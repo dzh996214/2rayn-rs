@@ -13,7 +13,7 @@ pub mod transport;
 pub use addr::{Address, TargetAddr};
 pub use error::{Error, Result};
 pub use inbound::{Socks5Auth, Socks5Server};
-pub use link::parse_share_link;
+pub use link::{format_share_link, parse_share_link};
 pub use outbound::{DirectOutbound, Outbound};
 pub use protocol::vless::Uuid;
 pub use protocol::{Command, ProxyProtocol};

@@ -178,7 +178,14 @@ pub(crate) fn parse_ss_plugin(plugin: &str) -> Result<(bool, Option<String>, Str
 }
 
 fn parse_ss_link(url: &Url) -> Result<ProxyConfig> {
-    let raw_user = percent_decode_str(url.username()).decode_utf8_lossy().into_owned();
+    let username = percent_decode_str(url.username()).decode_utf8_lossy().into_owned();
+    let raw_user = match url.password() {
+        Some(password) => format!(
+            "{username}:{}",
+            percent_decode_str(password).decode_utf8_lossy()
+        ),
+        None => username,
+    };
     let (method, password) = parse_ss_userinfo(&raw_user)?;
     let server = url
         .host_str()
@@ -189,6 +196,89 @@ fn parse_ss_link(url: &Url) -> Result<ProxyConfig> {
         .query_pairs()
         .map(|(k, v)| (k.to_ascii_lowercase(), v.into_owned()))
         .collect();
+    build_ss_config(method, password, server, port, params)
+}
+
+fn decode_base64_bytes(input: &str) -> Option<Vec<u8>> {
+    let cleaned: String = input.chars().filter(|c| !c.is_whitespace()).collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let mut padded = cleaned.replace('-', "+").replace('_', "/");
+    let rem = padded.len() % 4;
+    if rem == 1 {
+        return None;
+    }
+    if rem != 0 {
+        padded.push_str(&"=".repeat(4 - rem));
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(padded.as_bytes())
+        .ok()
+}
+
+/// Supports legacy Shadowrocket links: ss://base64(method:password@host:port)?plugin=...
+fn parse_ss_legacy(link: &str) -> Result<Option<ProxyConfig>> {
+    let rest = link.trim().strip_prefix("ss://").unwrap_or("");
+    let authority_end = rest.find(['?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.contains('@') {
+        return Ok(None);
+    }
+    let Some(decoded) = decode_base64_bytes(authority) else {
+        return Ok(None);
+    };
+    let Ok(decoded) = String::from_utf8(decoded) else {
+        return Ok(None);
+    };
+    let Some((cred, hostport)) = decoded.rsplit_once('@') else {
+        return Ok(None);
+    };
+    let Some((method_str, password)) = cred.split_once(':') else {
+        return Ok(None);
+    };
+    let method = SsMethod::parse(method_str)
+        .ok_or_else(|| Error::Config(format!("unsupported shadowsocks method: {method_str}")))?;
+    if password.is_empty() {
+        return Err(Error::Config("ss password is empty".into()));
+    }
+    let (server, port) = if let Some(rest) = hostport.strip_prefix('[') {
+        let (host, tail) = rest
+            .split_once(']')
+            .ok_or_else(|| Error::Config("invalid ss ipv6 host".into()))?;
+        let port = tail
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(443);
+        (host.to_string(), port)
+    } else if let Some((host, port)) = hostport.rsplit_once(':') {
+        let port = port
+            .parse::<u16>()
+            .map_err(|_| Error::Config(format!("invalid ss port: {port}")))?;
+        (host.to_string(), port)
+    } else {
+        (hostport.to_string(), 443)
+    };
+    if server.is_empty() {
+        return Err(Error::Config("ss link is missing a host".into()));
+    }
+    let query = rest[authority_end..]
+        .split_once('?')
+        .map(|(_, q)| q.split('#').next().unwrap_or(""))
+        .unwrap_or("");
+    let params: HashMap<String, String> = url::form_urlencoded::parse(query.as_bytes())
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.into_owned()))
+        .collect();
+    build_ss_config(method, password.to_string(), server, port, params).map(Some)
+}
+
+fn build_ss_config(
+    method: SsMethod,
+    password: String,
+    server: String,
+    port: u16,
+    params: HashMap<String, String>,
+) -> Result<ProxyConfig> {
     let mut tls = false;
     let mut ws_host = None;
     let mut ws_path = "/".to_string();
@@ -196,6 +286,13 @@ fn parse_ss_link(url: &Url) -> Result<ProxyConfig> {
         .get("allowinsecure")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
+    let ech_config_list = match params.get("ech_config").filter(|v| !v.is_empty()) {
+        Some(encoded) => Some(
+            decode_base64_bytes(encoded)
+                .ok_or_else(|| Error::Config("invalid ech_config base64".into()))?,
+        ),
+        None => None,
+    };
     let mut sni = params
         .get("sni")
         .or_else(|| params.get("peer"))
@@ -242,6 +339,7 @@ fn parse_ss_link(url: &Url) -> Result<ProxyConfig> {
     config.ws_path = ws_path;
     config.ws_host = ws_host;
     config.allow_insecure = allow_insecure;
+    config.ech_config_list = ech_config_list;
     config.early_data = Some(0);
     if let Some(ech) = params.get("ech") {
         config.ech = Some(EchConfigLink::parse(ech));
@@ -252,6 +350,11 @@ fn parse_ss_link(url: &Url) -> Result<ProxyConfig> {
 /// Parses `vless://`, `trojan://` and `ss://` share links.
 pub fn parse_share_link(link: &str) -> Result<ProxyConfig> {
     let link = link.trim();
+    if link.to_ascii_lowercase().starts_with("ss://") {
+        if let Some(config) = parse_ss_legacy(link)? {
+            return Ok(config);
+        }
+    }
     let url = Url::parse(link).map_err(|e| Error::Config(format!("invalid share link: {e}")))?;
     let scheme = url.scheme().to_ascii_lowercase();
     if scheme == "ss" {
@@ -308,6 +411,13 @@ pub fn parse_share_link(link: &str) -> Result<ProxyConfig> {
         .get("allowinsecure")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
+    let ech_config_list = match params.get("ech_config").filter(|v| !v.is_empty()) {
+        Some(encoded) => Some(
+            decode_base64_bytes(encoded)
+                .ok_or_else(|| Error::Config("invalid ech_config base64".into()))?,
+        ),
+        None => None,
+    };
 
     let transport = match params.get("type").map(|s| s.to_ascii_lowercase()).as_deref() {
         Some("ws") | None => TransportKind::Ws,
@@ -384,6 +494,7 @@ pub fn parse_share_link(link: &str) -> Result<ProxyConfig> {
     config.ws_path = ws_path;
     config.ws_host = ws_host;
     config.allow_insecure = allow_insecure;
+    config.ech_config_list = ech_config_list;
     config.early_data = if transport == TransportKind::Ws {
         early_data
     } else {
@@ -394,4 +505,152 @@ pub fn parse_share_link(link: &str) -> Result<ProxyConfig> {
         config.ech = Some(EchConfigLink::parse(ech));
     }
     Ok(config)
+}
+
+/// Serializes a ProxyConfig back into a share link (vless/trojan/ss), preserving
+/// allowInsecure, ECH settings and raw ECHConfigList (via the ech_config parameter).
+pub fn format_share_link(config: &ProxyConfig, name: Option<&str>) -> String {
+    fn encode(value: &str) -> String {
+        percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC).to_string()
+    }
+    let host = if config.server.contains(':') && !config.server.starts_with('[') {
+        format!("[{}]", config.server)
+    } else {
+        config.server.clone()
+    };
+    let mut params: Vec<(String, String)> = Vec::new();
+    let is_ss = matches!(config.protocol, ProtocolConfig::Shadowsocks { .. });
+    if is_ss {
+        let (password, method) = match &config.protocol {
+            ProtocolConfig::Shadowsocks { password, method } => (password.clone(), *method),
+            _ => unreachable!(),
+        };
+        let mut plugin = String::from("v2ray-plugin;mode=websocket");
+        if config.tls {
+            plugin.push_str(";tls");
+        }
+        if let Some(ws_host) = &config.ws_host {
+            plugin.push_str(&format!(";host={ws_host}"));
+        }
+        let path = if config.ws_path.is_empty() {
+            "/".to_string()
+        } else {
+            config.ws_path.clone()
+        };
+        plugin.push_str(&format!(";path={path}"));
+        params.push(("plugin".to_string(), plugin));
+        if let Some(sni) = &config.sni {
+            params.push(("sni".to_string(), sni.clone()));
+        }
+        if !config.alpn.is_empty() {
+            params.push(("alpn".to_string(), config.alpn.join(",")));
+        }
+        if config.allow_insecure {
+            params.push(("allowInsecure".to_string(), "1".to_string()));
+        }
+        if let Some(ech) = &config.ech {
+            let value = match &ech.sni {
+                Some(sni) => format!("{sni}+{}", ech.doh),
+                None => ech.doh.clone(),
+            };
+            params.push(("ech".to_string(), value));
+        } else if let Some(list) = &config.ech_config_list {
+            params.push((
+                "ech_config".to_string(),
+                base64::engine::general_purpose::STANDARD.encode(list),
+            ));
+        }
+        let query = params
+            .iter()
+            .map(|(k, v)| format!("{k}={}", encode(v)))
+            .collect::<Vec<_>>()
+            .join("&");
+        let fragment = name
+            .filter(|n| !n.trim().is_empty())
+            .map(|n| format!("#{}", encode(n)))
+            .unwrap_or_default();
+        let userinfo = base64::engine::general_purpose::STANDARD
+            .encode(format!("{}:{password}", method.name()));
+        return format!("ss://{userinfo}@{host}:{}?{query}{fragment}", config.port);
+    }
+    match &config.protocol {
+        ProtocolConfig::Vless { .. } => params.push(("encryption".to_string(), "none".to_string())),
+        ProtocolConfig::Trojan { .. } => {}
+        ProtocolConfig::Shadowsocks { .. } => unreachable!(),
+    }
+    params.push((
+        "security".to_string(),
+        if config.tls { "tls" } else { "none" }.to_string(),
+    ));
+    params.push((
+        "type".to_string(),
+        match config.transport {
+            TransportKind::Ws => "ws",
+            TransportKind::Xhttp => "xhttp",
+            TransportKind::Grpc => "grpc",
+        }
+        .to_string(),
+    ));
+    match config.transport {
+        TransportKind::Ws => {
+            let (path, _) = config.ws_request_path();
+            params.push(("path".to_string(), path));
+            if let Some(ws_host) = &config.ws_host {
+                params.push(("host".to_string(), ws_host.clone()));
+            }
+        }
+        TransportKind::Xhttp => {
+            params.push(("path".to_string(), config.normalized_path()));
+            if let Some(ws_host) = &config.ws_host {
+                params.push(("host".to_string(), ws_host.clone()));
+            }
+        }
+        TransportKind::Grpc => {
+            params.push(("servicename".to_string(), config.grpc_path()));
+            if let Some(authority) = &config.ws_host {
+                params.push(("authority".to_string(), authority.clone()));
+            }
+        }
+    }
+    if let Some(sni) = &config.sni {
+        params.push(("sni".to_string(), sni.clone()));
+    }
+    if !config.alpn.is_empty() {
+        params.push(("alpn".to_string(), config.alpn.join(",")));
+    }
+    if config.allow_insecure {
+        params.push(("allowInsecure".to_string(), "1".to_string()));
+    }
+    if let Some(ech) = &config.ech {
+        let value = match &ech.sni {
+            Some(sni) => format!("{sni}+{}", ech.doh),
+            None => ech.doh.clone(),
+        };
+        params.push(("ech".to_string(), value));
+    } else if let Some(list) = &config.ech_config_list {
+        params.push((
+            "ech_config".to_string(),
+            base64::engine::general_purpose::STANDARD.encode(list),
+        ));
+    }
+    let query = params
+        .iter()
+        .map(|(k, v)| format!("{k}={}", encode(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+    let fragment = name
+        .filter(|n| !n.trim().is_empty())
+        .map(|n| format!("#{}", encode(n)))
+        .unwrap_or_default();
+    match &config.protocol {
+        ProtocolConfig::Vless { uuid } => {
+            format!("vless://{uuid}@{host}:{}?{query}{fragment}", config.port)
+        }
+        ProtocolConfig::Trojan { password } => format!(
+            "trojan://{}@{host}:{}?{query}{fragment}",
+            encode(password),
+            config.port
+        ),
+        ProtocolConfig::Shadowsocks { .. } => unreachable!(),
+    }
 }

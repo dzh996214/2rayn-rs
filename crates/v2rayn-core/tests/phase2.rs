@@ -1183,6 +1183,32 @@ fn phase2_share_links() {
     assert_eq!(cfg.ws_path, "/ws?enc=aes-256-gcm");
     assert_eq!(cfg.sni.as_deref(), Some("cdn.example.com"));
 
+    let plain_ss = "ss://aes-128-gcm:pass%40word@example.com:8443?plugin=v2ray-plugin%3Bmode%3Dwebsocket%3Btls%3Bpath%3D%2Fws#p";
+    let cfg = v2rayn_core::parse_share_link(plain_ss).unwrap();
+    match &cfg.protocol {
+        ProtocolConfig::Shadowsocks { method, password } => {
+            assert_eq!(*method, SsMethod::Aes128Gcm);
+            assert_eq!(password, "pass@word");
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+    assert_eq!(cfg.ws_path, "/ws?enc=aes-128-gcm");
+
+    let legacy_body = base64::engine::general_purpose::STANDARD.encode("aes-256-gcm:pw@example.net:443");
+    let legacy = format!("ss://{legacy_body}?plugin=v2ray-plugin%3Bmode%3Dwebsocket%3Btls%3Bpath%3D%2Flegacy#old");
+    let cfg = v2rayn_core::parse_share_link(&legacy).unwrap();
+    assert_eq!(cfg.server, "example.net");
+    assert_eq!(cfg.port, 443);
+    assert_eq!(cfg.ws_path, "/legacy?enc=aes-256-gcm");
+    assert!(cfg.tls);
+    match &cfg.protocol {
+        ProtocolConfig::Shadowsocks { method, password } => {
+            assert_eq!(*method, SsMethod::Aes256Gcm);
+            assert_eq!(password, "pw");
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+
     let ech = format!(
         "vless://{UUID}@example.com:443?security=tls&type=ws&path=%2F&ech=example.com%2Bhttps%3A%2F%2F223.5.5.5%2Fdns-query#e"
     );
@@ -1390,6 +1416,43 @@ async fn ech_prepare_uses_doh_https_record() {
     let tls = v2rayn_core::transport::build_client_tls_config_with_ech(&alpn, None, Some(&list))
         .expect("build TLS config with ECH");
     assert_eq!(tls.alpn_protocols, vec![b"http/1.1".to_vec()]);
+}
+
+#[test]
+fn share_link_format_roundtrip_preserves_fields() {
+    let ech_b64 = base64::engine::general_purpose::STANDARD.encode(test_ech_config_list());
+    let cases = vec![
+        format!(
+            "vless://{UUID}@a.example:443?security=tls&type=ws&path=%2Fws%3Fed%3D2560&host=cdn.example&sni=a.example&alpn=http%2F1.1&allowInsecure=1&ech_config={ech_b64}#vless"
+        ),
+        format!(
+            "vless://{UUID}@b.example:8443?security=tls&type=xhttp&path=%2Fxh&host=b.example&sni=b.example#xhttp"
+        ),
+        format!(
+            "trojan://p%40ss@c.example:443?security=tls&type=grpc&servicename=svc&authority=c.example&sni=c.example#trojan"
+        ),
+        format!(
+            "ss://{}@d.example:443?plugin=v2ray-plugin%3Bmode%3Dwebsocket%3Btls%3Bhost%3Dd.example%3Bpath%3D%2Fss&sni=d.example&allowInsecure=1&ech_config={ech_b64}#ss",
+            base64::engine::general_purpose::STANDARD.encode(format!("aes-256-gcm:{UUID}"))
+        ),
+    ];
+    for (i, link) in cases.iter().enumerate() {
+        let cfg = v2rayn_core::parse_share_link(link).expect("parse original");
+        let formatted = v2rayn_core::format_share_link(&cfg, Some("节点名"));
+        let again = v2rayn_core::parse_share_link(&formatted).expect("parse formatted");
+        assert_eq!(again.server, cfg.server, "case {i}");
+        assert_eq!(again.port, cfg.port, "case {i}");
+        assert_eq!(again.tls, cfg.tls, "case {i}");
+        assert_eq!(again.transport, cfg.transport, "case {i}");
+        assert_eq!(again.sni, cfg.sni, "case {i}");
+        assert_eq!(again.alpn, cfg.alpn, "case {i}");
+        assert_eq!(again.ws_path, cfg.ws_path, "case {i}");
+        assert_eq!(again.ws_host, cfg.ws_host, "case {i}");
+        assert_eq!(again.early_data, cfg.early_data, "case {i}");
+        assert_eq!(again.allow_insecure, cfg.allow_insecure, "case {i}");
+        assert_eq!(again.ech_config_list, cfg.ech_config_list, "case {i}");
+        assert_eq!(again.protocol, cfg.protocol, "case {i}");
+    }
 }
 
 #[test]
