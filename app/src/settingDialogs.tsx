@@ -586,8 +586,50 @@ export function OptionSettingDialog({
               width={240}
             />
           </Row>
-          <Row label="多线程测试时的并发数量">
-            <input className="tbx" value="6" disabled style={{ maxWidth: 100 }} />
+          <Row label="策略组测试" hint="对自动选择 / 负载均衡策略组内的节点批量测试（需先在下方保存策略设置）">
+            <button
+              type="button"
+              className="btn btn-default"
+              disabled={snap.settings.policy_mode === "off"}
+              title={snap.settings.policy_mode === "off" ? "请先启用节点选择策略并保存" : "对策略组内节点批量测延迟"}
+              onClick={async () => {
+                try {
+                  const count = await api.testPolicyGroup("latency");
+                  toast("info", `开始策略组延迟测试 ${count} 个节点`);
+                  await refresh();
+                } catch (e) {
+                  toast("err", errorText(e));
+                }
+              }}
+            >
+              测试策略组延迟
+            </button>
+            <button
+              type="button"
+              className="btn btn-default"
+              style={{ marginLeft: 8 }}
+              disabled={snap.settings.policy_mode === "off"}
+              title={snap.settings.policy_mode === "off" ? "请先启用节点选择策略并保存" : "对策略组内节点批量测速"}
+              onClick={async () => {
+                try {
+                  const count = await api.testPolicyGroup("speed");
+                  toast("info", `开始策略组速度测试 ${count} 个节点`);
+                  await refresh();
+                } catch (e) {
+                  toast("err", errorText(e));
+                }
+              }}
+            >
+              测试策略组速度
+            </button>
+          </Row>
+          <Row label="多线程测试时的并发数量" hint="测速时每个节点同时建立的下载连接数（1-16，默认 4）">
+            <input
+              className="tbx"
+              style={{ maxWidth: 100 }}
+              value={String(draft.speed_test_concurrency)}
+              onChange={(e) => set("speed_test_concurrency", Number(e.target.value) || 0)}
+            />
           </Row>
           <Row label="测速单个超时值" hint="1-60 秒">
             <input
@@ -597,14 +639,24 @@ export function OptionSettingDialog({
               onChange={(e) => set("test_timeout_secs", Number(e.target.value) || 0)}
             />
           </Row>
-          <Row label="测速文件地址">
-            <input className="tbx" value="" disabled placeholder="当前版本不支持速度测试" />
+          <Row label="测速文件地址" hint="支持 http:// 与 https://，通过节点多线程下载测速（单次最长 10 秒）">
+            <input
+              className="tbx"
+              value={draft.speed_test_url}
+              onChange={(e) => set("speed_test_url", e.target.value)}
+              placeholder="https://speed.cloudflare.com/__down?bytes=10000000"
+            />
           </Row>
           <Row label="真连接测试地址" hint="仅支持 http:// 地址（通过代理请求 HTTP 响应测速）">
             <input className="tbx" value={draft.test_url} onChange={(e) => set("test_url", e.target.value)} />
           </Row>
-          <Row label="UDP 测试地址">
-            <input className="tbx" value="" disabled placeholder="当前版本不支持 UDP 测试" />
+          <Row label="UDP 测试地址" hint="经节点发送 DNS 查询测 RTT，如 dns:8.8.8.8 或 dns:1.1.1.1:53">
+            <input
+              className="tbx"
+              value={draft.udp_test_target}
+              onChange={(e) => set("udp_test_target", e.target.value)}
+              placeholder="dns:8.8.8.8"
+            />
           </Row>
         </>
       )}

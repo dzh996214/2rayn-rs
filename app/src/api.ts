@@ -58,6 +58,54 @@ export interface NodeTrafficView {
   down_total: number;
 }
 
+export interface DayTrafficView {
+  date: string;
+  proxy_up: number;
+  proxy_down: number;
+  direct_up: number;
+  direct_down: number;
+}
+
+export interface SpeedResult {
+  id: string;
+  ok: boolean;
+  mbps: number | null;
+  bytes: number;
+  elapsed_ms: number;
+  error: string | null;
+  ts: number;
+}
+
+export interface ConnectionView {
+  id: number;
+  source: string;
+  target: string;
+  node: string;
+  node_id: string;
+  protocol: string;
+  started_ms: number;
+  duration_ms: number;
+  up: number;
+  down: number;
+}
+
+export interface BackupFileView {
+  name: string;
+  path: string;
+  size: number;
+  modified_ms: number;
+}
+
+export interface BackupImportResult {
+  mode: string;
+  added_nodes: number;
+  skipped_nodes: number;
+  added_subs: number;
+  skipped_subs: number;
+  settings_restored: boolean;
+  message: string;
+}
+
 export interface RoutingItemView {
   id: string;
   remarks: string;
@@ -121,6 +169,9 @@ export interface Settings {
   geosite_urls: string;
   policy_mode: string;
   policy_group: string;
+  speed_test_url: string;
+  speed_test_concurrency: number;
+  udp_test_target: string;
 }
 
 export interface LatencyResult {
@@ -172,6 +223,9 @@ export interface Snapshot {
   routing_items: RoutingItemView[];
   traffic: TrafficView;
   node_traffic: Record<string, NodeTrafficView>;
+  traffic_history: DayTrafficView[];
+  speed: Record<string, SpeedResult>;
+  connections: ConnectionView[];
 }
 
 export interface ImportResult {
@@ -186,11 +240,13 @@ export const api = {
   importLinks: (text: string, source?: string | null) =>
     invoke<ImportResult>("import_links", { text, source: source ?? null }),
   importClipboard: () => invoke<ImportResult>("import_clipboard"),
-  addSubscription: (remarks: string, url: string) =>
-    invoke<Snapshot>("add_subscription", { remarks, url }),
+  addSubscription: (sub: Subscription) =>
+    invoke<Snapshot>("add_subscription", { remarks: sub.remarks, url: sub.url, sub }),
   editSubscription: (sub: Subscription) => invoke<Snapshot>("edit_subscription", { sub }),
   updateSubscription: (id: string) => invoke<Snapshot>("update_subscription", { id }),
+  updateSubscriptionViaProxy: (id: string) => invoke<Snapshot>("update_subscription_via_proxy", { id }),
   updateAllSubscriptions: () => invoke<string>("update_all_subscriptions"),
+  updateAllSubscriptionsViaProxy: () => invoke<string>("update_all_subscriptions_via_proxy"),
   removeSubscription: (id: string) => invoke<Snapshot>("remove_subscription", { id }),
   removeNodes: (ids: string[]) => invoke<Snapshot>("remove_nodes", { ids }),
   removeNode: (id: string) => invoke<Snapshot>("remove_node", { id }),
@@ -213,6 +269,15 @@ export const api = {
   setSysProxyMode: (mode: string) => invoke<Snapshot>("set_sys_proxy_mode", { mode }),
   testNodes: (ids?: string[]) => invoke<number>("test_nodes", { ids: ids ?? null }),
   testTcping: (ids?: string[]) => invoke<number>("test_tcping", { ids: ids ?? null }),
+  testUdp: (ids?: string[]) => invoke<number>("test_udp", { ids: ids ?? null }),
+  testSpeed: (ids?: string[], concurrency?: number, url?: string) =>
+    invoke<number>("test_speed", {
+      ids: ids ?? null,
+      concurrency: concurrency ?? null,
+      url: url ?? null,
+    }),
+  testPolicyGroup: (mode?: "latency" | "speed") =>
+    invoke<number>("test_policy_group", { mode: mode ?? "latency" }),
   clearLatency: () => invoke<void>("clear_latency"),
   getAutostart: () => invoke<boolean>("get_autostart"),
   setAutostart: (enabled: boolean) => invoke<boolean>("set_autostart", { enabled }),
@@ -226,6 +291,14 @@ export const api = {
   exportNodeConfig: (id: string) => invoke<string>("export_node_config", { id }),
   exportNodeConfigToFile: (id: string) => invoke<string>("export_node_config_to_file", { id }),
   exportLinksBase64: (ids: string[]) => invoke<string>("export_links_base64", { ids }),
+  exportInnerLinks: (ids: string[]) => invoke<string>("export_inner_links", { ids }),
+  exportBackup: () => invoke<string>("export_backup"),
+  listBackups: () => invoke<BackupFileView[]>("list_backups"),
+  importBackup: (path: string, mode: "overwrite" | "merge") =>
+    invoke<BackupImportResult>("import_backup", { path, mode }),
+  listConnections: () => invoke<ConnectionView[]>("list_connections"),
+  closeConnection: (id: number) => invoke<boolean>("close_connection", { id }),
+  closeAllConnections: () => invoke<number>("close_all_connections"),
   qrSvg: (text: string) => invoke<string>("qr_svg", { text }),
   scanQrImage: (path?: string | null) => invoke<string>("scan_qr_image", { path: path ?? null }),
   checkUpdate: () => invoke<UpdateInfo>("check_update"),

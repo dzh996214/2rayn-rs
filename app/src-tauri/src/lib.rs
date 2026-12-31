@@ -27,26 +27,37 @@ use v2rayn_core::outbound::{
     RawTrojanOutbound, Socks5Outbound, TrojanFallbackOutbound,
 };
 use v2rayn_core::proxy::{ProtocolConfig, ProxyConfig, TransportKind};
+use v2rayn_core::transport::{
+    build_client_tls_config, tls_over_transport, transport_into_stream, AsyncStream,
+};
 use v2rayn_core::{
     format_share_link, parse_share_link, parse_subscription_lenient, Error as CoreError,
-    ProxyOutbound, Socks5Auth, Socks5Server, SubscriptionFormat, TargetAddr,
+    ProxyOutbound, Socks5Auth, SubscriptionFormat, TargetAddr,
 };
 
+pub mod backup;
+pub mod connections;
 pub mod geo;
 pub mod http_inbound;
+pub mod inner_share;
+pub mod probe;
 pub mod routing;
 pub mod traffic;
 pub mod tun;
+use connections::{ConnectionRegistry, ConnectionView};
 use geo::DbMeta;
-use traffic::{CountingOutbound, NodeTrafficView, TrafficStats, TrafficView};
+use traffic::{CountingOutbound, DayTrafficView, NodeTrafficView, TrafficStats, TrafficView};
 use routing::{
     geo_codes, parse_rules, rule_views, uses_geo_rules, GeoRules, RouteAction, RouteRuleView,
     RoutingOutbound,
 };
 
 const MAX_LOGS: usize = 400;
-const DEFAULT_LISTEN_PORT: u16 = 10808;
+pub(crate) const DEFAULT_LISTEN_PORT: u16 = 10808;
 const MAX_LATENCY_CONCURRENCY: usize = 6;
+const MAX_SPEED_NODE_CONCURRENCY: usize = 2;
+const SPEED_TEST_MAX_DURATION_SECS: u64 = 10;
+const SPEED_TEST_MAX_BYTES_PER_CONN: u64 = 64 * 1024 * 1024;
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -137,7 +148,7 @@ fn default_true() -> bool {
     true
 }
 
-fn default_listen_port() -> u16 {
+pub(crate) fn default_listen_port() -> u16 {
     DEFAULT_LISTEN_PORT
 }
 
@@ -145,12 +156,24 @@ fn default_transport() -> String {
     "ws".to_string()
 }
 
-fn default_test_url() -> String {
+pub(crate) fn default_test_url() -> String {
     "http://www.gstatic.com/generate_204".to_string()
 }
 
-fn default_test_timeout() -> u64 {
+pub(crate) fn default_test_timeout() -> u64 {
     5
+}
+
+pub(crate) fn default_speed_test_url() -> String {
+    "https://speed.cloudflare.com/__down?bytes=10000000".to_string()
+}
+
+pub(crate) fn default_speed_test_concurrency() -> u32 {
+    4
+}
+
+pub(crate) fn default_udp_test_target() -> String {
+    "dns:8.8.8.8".to_string()
 }
 
 fn default_http_port() -> u16 {
@@ -215,6 +238,12 @@ pub struct Settings {
     pub policy_mode: String,
     #[serde(default)]
     pub policy_group: String,
+    #[serde(default = "default_speed_test_url")]
+    pub speed_test_url: String,
+    #[serde(default = "default_speed_test_concurrency")]
+    pub speed_test_concurrency: u32,
+    #[serde(default = "default_udp_test_target")]
+    pub udp_test_target: String,
 }
 
 fn default_main_layout() -> String {
@@ -272,6 +301,9 @@ impl Default for Settings {
             geosite_urls: String::new(),
             policy_mode: default_policy_mode(),
             policy_group: String::new(),
+            speed_test_url: default_speed_test_url(),
+            speed_test_concurrency: default_speed_test_concurrency(),
+            udp_test_target: default_udp_test_target(),
         }
     }
 }
@@ -306,6 +338,17 @@ pub struct LatencyResult {
     pub ts: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpeedResult {
+    pub id: String,
+    pub ok: bool,
+    pub mbps: Option<f64>,
+    pub bytes: u64,
+    pub elapsed_ms: u64,
+    pub error: Option<String>,
+    pub ts: u64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Snapshot {
     pub nodes: Vec<Node>,
@@ -333,6 +376,9 @@ pub struct Snapshot {
     pub routing_items: Vec<RoutingItemView>,
     pub traffic: TrafficView,
     pub node_traffic: HashMap<String, NodeTrafficView>,
+    pub traffic_history: Vec<DayTrafficView>,
+    pub speed: HashMap<String, SpeedResult>,
+    pub connections: Vec<ConnectionView>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -494,8 +540,6 @@ impl Write for LogLineWriter {
 struct ActiveConn {
     shutdown: Option<oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<()>,
-    socks_shutdown: Option<oneshot::Sender<()>>,
-    socks_task: tokio::task::JoinHandle<()>,
     http_shutdown: Option<oneshot::Sender<()>>,
     http_task: Option<tokio::task::JoinHandle<()>>,
     addr: String,
@@ -520,6 +564,8 @@ pub struct AppState {
     geo: AsyncMutex<Option<(Arc<GeoRules>, (HashSet<String>, HashSet<String>))>>,
     ruleset_warning: Mutex<Option<String>>,
     traffic: Arc<TrafficStats>,
+    speed: Arc<Mutex<HashMap<String, SpeedResult>>>,
+    connections: Arc<ConnectionRegistry>,
 }
 
 impl AppState {
@@ -544,7 +590,19 @@ impl AppState {
             geo: AsyncMutex::new(None),
             ruleset_warning: Mutex::new(None),
             traffic,
+            speed: Arc::new(Mutex::new(HashMap::new())),
+            connections: Arc::new(ConnectionRegistry::new()),
         }
+    }
+
+    async fn proxy_endpoint(&self) -> Option<String> {
+        let guard = self.conn.lock().await;
+        let active = guard.as_ref()?;
+        if active.task.is_finished() {
+            return None;
+        }
+        let addr = active.addr.strip_prefix("mixed://").unwrap_or(&active.addr);
+        Some(format!("http://{addr}"))
     }
 
     fn custom_ruleset_urls(&self, geoip: bool) -> Vec<String> {
@@ -759,7 +817,7 @@ fn subscription_default_name(url: &str, index: usize) -> String {
         .unwrap_or_else(|| format!("订阅 {index}"))
 }
 
-fn migrate_store(store: &mut Store) {
+pub(crate) fn migrate_store(store: &mut Store) {
     if store.subscriptions.is_empty() {
         let mut sources: Vec<String> = Vec::new();
         for node in &store.nodes {
@@ -1258,6 +1316,43 @@ fn parse_import_text(text: &str, source: Option<String>) -> (Vec<Node>, Vec<Stri
     (nodes, errors)
 }
 
+fn subscription_format_of(sub_type: &str) -> SubscriptionFormat {
+    match sub_type.trim().to_ascii_lowercase().as_str() {
+        "clash" | "mihomo" => SubscriptionFormat::Clash,
+        "sing-box" | "singbox" | "sing_box" => SubscriptionFormat::SingBox,
+        "原样" | "plain" | "raw" => SubscriptionFormat::Plain,
+        _ => SubscriptionFormat::Auto,
+    }
+}
+
+fn parse_import_text_with_format(
+    text: &str,
+    source: Option<String>,
+    format: SubscriptionFormat,
+) -> (Vec<Node>, Vec<String>) {
+    if format == SubscriptionFormat::Auto {
+        return parse_import_text(text, source);
+    }
+    if format == SubscriptionFormat::Plain {
+        let links = extract_links(text);
+        if !links.is_empty() {
+            let nodes = links
+                .into_iter()
+                .map(|link| node_from_link(&link, source.clone()))
+                .collect();
+            return (nodes, Vec::new());
+        }
+    }
+    let parsed = parse_subscription_lenient(text, format);
+    let mut nodes = Vec::new();
+    for (index, cfg) in parsed.configs.iter().enumerate() {
+        let name = format!("节点 {} · {}", index + 1, cfg.server);
+        let link = link_from_config(cfg, &name);
+        nodes.push(node_from_config(cfg, link, name, source.clone()));
+    }
+    (nodes, parsed.errors)
+}
+
 fn apply_import(state: &AppState, new_nodes: Vec<Node>, parse_errors: Vec<String>) -> ImportResult {
     let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
     let mut existing: HashSet<String> = store.nodes.iter().map(|n| n.link.clone()).collect();
@@ -1334,16 +1429,68 @@ fn apply_import(state: &AppState, new_nodes: Vec<Node>, parse_errors: Vec<String
     }
 }
 
-fn fetch_subscription_with_ua(url: &str, user_agent: Option<&str>) -> Result<String, String> {
+pub(crate) fn parse_sub_headers(text: &str) -> Result<Vec<(String, String)>, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(trimmed).map_err(|e| format!("请求头需为 JSON 对象: {e}"))?;
+    let map = value
+        .as_object()
+        .ok_or_else(|| "请求头需为 JSON 对象，如 {\"X-hwid\":\"my_device\"}".to_string())?;
+    let mut out = Vec::new();
+    for (key, val) in map {
+        let name = key.trim().to_string();
+        if name.is_empty() {
+            return Err("请求头名称不能为空".into());
+        }
+        if !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+        {
+            return Err(format!("请求头名称无效: {name}"));
+        }
+        let value = match val {
+            serde_json::Value::String(v) => v.clone(),
+            serde_json::Value::Number(v) => v.to_string(),
+            serde_json::Value::Bool(v) => v.to_string(),
+            _ => return Err(format!("请求头 {name} 的值需为字符串")),
+        };
+        if value.contains('\r') || value.contains('\n') {
+            return Err(format!("请求头 {name} 的值不能包含换行"));
+        }
+        out.push((name, value));
+    }
+    Ok(out)
+}
+
+fn fetch_subscription(
+    url: &str,
+    user_agent: Option<&str>,
+    headers: &str,
+    proxy: Option<&str>,
+) -> Result<String, String> {
     let ua = user_agent
         .map(|s| s.to_string())
         .unwrap_or_else(|| format!("v2rayN-Rust/{}", env!("CARGO_PKG_VERSION")));
-    let agent = ureq::AgentBuilder::new()
+    let header_list = parse_sub_headers(headers)?;
+    let mut builder = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(25))
-        .user_agent(&ua)
-        .build();
-    let resp = agent
-        .get(url)
+        .user_agent(&ua);
+    if let Some(proxy_url) = proxy {
+        let parsed = ureq::Proxy::new(proxy_url).map_err(|e| format!("代理地址无效: {e}"))?;
+        builder = builder.proxy(parsed);
+    }
+    let agent = builder.build();
+    let mut request = agent.get(url);
+    for (key, value) in &header_list {
+        if key.eq_ignore_ascii_case("user-agent") {
+            continue;
+        }
+        request = request.set(key, value);
+    }
+    let resp = request
         .call()
         .map_err(|e| format!("订阅请求失败: {e}"))?;
     let mut body = String::new();
@@ -1352,6 +1499,50 @@ fn fetch_subscription_with_ua(url: &str, user_agent: Option<&str>) -> Result<Str
         .read_to_string(&mut body)
         .map_err(|e| format!("读取订阅响应失败: {e}"))?;
     Ok(body)
+}
+
+async fn preresolve_node(node: Node) -> Node {
+    if !node.supported || is_ip_host(&node.server) {
+        return node;
+    }
+    let host = node.server.clone();
+    let port = node.port;
+    let lookup = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::net::lookup_host((host.as_str(), port)),
+    )
+    .await;
+    let ip = match lookup {
+        Ok(Ok(addrs)) => {
+            let ips: Vec<std::net::IpAddr> = addrs.map(|a| a.ip()).collect();
+            ips.iter().find(|ip| ip.is_ipv4()).copied().or_else(|| ips.first().copied())
+        }
+        _ => None,
+    };
+    let Some(ip) = ip else {
+        tracing::debug!("预解析节点「{}」域名 {} 失败，保留原域名", node.name, host);
+        return node;
+    };
+    let Ok(mut cfg) = parse_share_link(&node.link) else {
+        return node;
+    };
+    if cfg.server != host {
+        return node;
+    }
+    let authority = cfg.host_header();
+    cfg.server = ip.to_string();
+    if cfg.ws_host.is_none() {
+        cfg.ws_host = Some(authority);
+    }
+    if cfg.tls && cfg.sni.is_none() {
+        cfg.sni = Some(host.clone());
+    }
+    let link = link_from_config(&cfg, &node.name);
+    let mut updated = node_from_link(&link, node.source.clone());
+    updated.name = node.name.clone();
+    updated.preferred_ip = node.preferred_ip.clone();
+    tracing::info!("预解析节点「{}」域名 {} → {}", node.name, host, ip);
+    updated
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2328,6 +2519,177 @@ async fn measure_node(
     }
 }
 
+async fn measure_udp_node(
+    node: &Node,
+    settings: &Settings,
+    timeout: Duration,
+    geo: Option<Arc<GeoRules>>,
+) -> Result<u64, String> {
+    let (host, port) = probe::parse_udp_target(&settings.udp_test_target)?;
+    let id: u16 = (now_ms() & 0xffff) as u16;
+    let query = probe::build_dns_query(id, "www.gstatic.com");
+    let prepared = prepare_node_outbound_with_geo(node, settings, geo).await?;
+    let target = TargetAddr::from_host_port(&host, port);
+    let started = Instant::now();
+    match tokio::time::timeout(timeout, prepared.outbound.dns_query(&target, &query)).await {
+        Ok(Ok(resp)) => {
+            if !probe::valid_dns_response(id, &resp) {
+                return Err("UDP 响应不是有效的 DNS 应答".to_string());
+            }
+            Ok(started.elapsed().as_millis() as u64)
+        }
+        Ok(Err(e)) => Err(format!("UDP 测试失败: {e}")),
+        Err(_) => Err("超时".to_string()),
+    }
+}
+
+async fn speed_download_stream(
+    outbound: Arc<dyn Outbound>,
+    target: &probe::SpeedTarget,
+    timeout: Duration,
+    deadline: Instant,
+    max_bytes: u64,
+) -> Result<u64, String> {
+    let addr = TargetAddr::from_host_port(&target.host, target.port);
+    let transport = tokio::time::timeout(timeout, outbound.connect_tcp(&addr))
+        .await
+        .map_err(|_| "连接测速地址超时".to_string())?
+        .map_err(|e| format!("连接测速地址失败: {e}"))?;
+    let mut stream: Box<dyn AsyncStream> = if target.tls {
+        let config = build_client_tls_config(&[], None)
+            .map_err(|e| format!("构建 TLS 配置失败: {e}"))?;
+        tokio::time::timeout(
+            timeout,
+            tls_over_transport(transport, &target.host, config),
+        )
+        .await
+        .map_err(|_| "TLS 握手超时".to_string())?
+        .map_err(|e| format!("TLS 握手失败: {e}"))?
+    } else {
+        transport_into_stream(transport)
+    };
+    let request = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: v2rayN-Rust/{}\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+        target.path,
+        target.host_header,
+        env!("CARGO_PKG_VERSION")
+    );
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .map_err(|e| format!("发送测速请求失败: {e}"))?;
+    let mut header_buf: Vec<u8> = Vec::with_capacity(1024);
+    let mut body_started = false;
+    let mut body_bytes: u64 = 0;
+    let mut buf = vec![0u8; 32 * 1024];
+    loop {
+        if body_bytes >= max_bytes || Instant::now() >= deadline {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let read = tokio::time::timeout(remaining.min(Duration::from_secs(10)), stream.read(&mut buf)).await;
+        match read {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => {
+                if body_started {
+                    body_bytes += n as u64;
+                } else {
+                    header_buf.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = header_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&header_buf[..pos]);
+                        let status: u16 = head
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0);
+                        if !(200..300).contains(&status) {
+                            return Err(format!("测速地址返回 HTTP {status}"));
+                        }
+                        body_started = true;
+                        body_bytes += (header_buf.len() - pos - 4) as u64;
+                        header_buf.clear();
+                    } else if header_buf.len() > 64 * 1024 {
+                        return Err("测速响应头过大".to_string());
+                    }
+                }
+            }
+            Ok(Err(e)) => {
+                if body_bytes == 0 {
+                    return Err(format!("读取测速响应失败: {e}"));
+                }
+                break;
+            }
+            Err(_) => {
+                if body_bytes == 0 {
+                    return Err("测速超时".to_string());
+                }
+                break;
+            }
+        }
+    }
+    if !body_started {
+        return Err("测速响应不完整".to_string());
+    }
+    Ok(body_bytes.min(max_bytes))
+}
+
+async fn measure_speed_node(
+    node: &Node,
+    settings: &Settings,
+    geo: Option<Arc<GeoRules>>,
+    target: &probe::SpeedTarget,
+    concurrency: usize,
+    timeout: Duration,
+) -> Result<(f64, u64, u64), String> {
+    let prepared = prepare_node_outbound_with_geo(node, settings, geo).await?;
+    let outbound = prepared.outbound.clone();
+    let deadline = Instant::now() + Duration::from_secs(SPEED_TEST_MAX_DURATION_SECS);
+    let started = Instant::now();
+    let mut handles = Vec::with_capacity(concurrency);
+    for _ in 0..concurrency {
+        let outbound = outbound.clone();
+        let target = target.clone();
+        handles.push(tokio::spawn(async move {
+            speed_download_stream(
+                outbound,
+                &target,
+                timeout,
+                deadline,
+                SPEED_TEST_MAX_BYTES_PER_CONN,
+            )
+            .await
+        }));
+    }
+    let mut total = 0u64;
+    let mut ok_count = 0usize;
+    let mut first_err: Option<String> = None;
+    for handle in handles {
+        match handle.await {
+            Ok(Ok(bytes)) => {
+                total += bytes;
+                ok_count += 1;
+            }
+            Ok(Err(e)) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(format!("测速任务失败: {e}"));
+                }
+            }
+        }
+    }
+    drop(prepared);
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    if ok_count == 0 || total == 0 {
+        return Err(first_err.unwrap_or_else(|| "测速没有下载到数据".to_string()));
+    }
+    Ok((probe::speed_mbps(total, elapsed_ms), total, elapsed_ms))
+}
+
 async fn build_snapshot(state: &AppState) -> Snapshot {
     let (nodes, selected_id, settings) = {
         let guard = state.store.lock().unwrap_or_else(|e| e.into_inner());
@@ -2416,6 +2778,13 @@ async fn build_snapshot(state: &AppState) -> Snapshot {
         routing_items,
         traffic: state.traffic.view(),
         node_traffic: state.traffic.node_views(),
+        traffic_history: state.traffic.history_views(),
+        speed: state
+            .speed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone(),
+        connections: state.connections.views(),
     }
 }
 
@@ -2423,9 +2792,6 @@ async fn stop_conn(state: &AppState) {
     let mut guard = state.conn.lock().await;
     if let Some(mut active) = guard.take() {
         if let Some(tx) = active.shutdown.take() {
-            let _ = tx.send(());
-        }
-        if let Some(tx) = active.socks_shutdown.take() {
             let _ = tx.send(());
         }
         if let Some(tx) = active.http_shutdown.take() {
@@ -2437,12 +2803,7 @@ async fn stop_conn(state: &AppState) {
         {
             active.task.abort();
         }
-        if tokio::time::timeout(Duration::from_secs(2), &mut active.socks_task)
-            .await
-            .is_err()
-        {
-            active.socks_task.abort();
-        }
+        state.connections.close_all();
         if let Some(mut http_task) = active.http_task.take() {
             if tokio::time::timeout(Duration::from_secs(2), &mut http_task)
                 .await
@@ -2652,26 +3013,6 @@ async fn do_connect(
     }
     *state.tun_error.lock().unwrap_or_else(|e| e.into_inner()) = tun_error;
     let auth_enabled = socks_auth.is_some();
-    let server = Socks5Server::bind(("127.0.0.1", 0), socks_auth, socks_outbound)
-        .await
-        .map_err(|e| {
-            let message = format!("启动内部 SOCKS5 服务失败: {e}");
-            tracing::error!("{message}");
-            message
-        })?;
-    let socks_internal = server.local_addr().map_err(|e| e.to_string())?;
-    let (tx, rx) = oneshot::channel::<()>();
-    let task = tokio::spawn(async move {
-        let result = server
-            .run_with_shutdown(async move {
-                let _ = rx.await;
-            })
-            .await;
-        match result {
-            Ok(()) => tracing::info!("SOCKS5 服务已停止"),
-            Err(e) => tracing::error!("SOCKS5 服务异常退出: {e}"),
-        }
-    });
     let mixed_listener = TcpListener::bind(("127.0.0.1", listen_port))
         .await
         .map_err(|e| {
@@ -2680,8 +3021,15 @@ async fn do_connect(
             message
         })?;
     let addr = mixed_listener.local_addr().map_err(|e| e.to_string())?;
-    let mixed_server =
-        http_inbound::MixedServer::new(mixed_listener, http_outbound.clone(), socks_internal);
+    let registry = state.connections.clone();
+    let mixed_server = http_inbound::MixedServer::new(
+        mixed_listener,
+        http_outbound.clone(),
+        registry.clone(),
+        display_name.clone(),
+        display_id.clone(),
+        socks_auth.clone(),
+    );
     let (mtx, mrx) = oneshot::channel::<()>();
     let mixed_task = tokio::spawn(async move {
         mixed_server
@@ -2695,7 +3043,14 @@ async fn do_connect(
         match TcpListener::bind(("127.0.0.1", http_port)).await {
             Ok(listener) => {
                 let http_local = listener.local_addr().map_err(|e| e.to_string())?;
-                let second = http_inbound::MixedServer::new(listener, http_outbound, socks_internal);
+                let second = http_inbound::MixedServer::new(
+                    listener,
+                    http_outbound,
+                    registry.clone(),
+                    display_name.clone(),
+                    display_id.clone(),
+                    socks_auth.clone(),
+                );
                 let (htx, hrx) = oneshot::channel::<()>();
                 let htask = tokio::spawn(async move {
                     second
@@ -2755,8 +3110,6 @@ async fn do_connect(
     *state.conn.lock().await = Some(ActiveConn {
         shutdown: Some(mtx),
         task: mixed_task,
-        socks_shutdown: Some(tx),
-        socks_task: task,
         http_shutdown,
         http_task,
         addr: addr_text,
@@ -2872,7 +3225,11 @@ fn filter_alias(nodes: Vec<Node>, pattern: &str) -> Result<Vec<Node>, String> {
     Ok(nodes.into_iter().filter(|n| re.is_match(&n.name)).collect())
 }
 
-async fn fetch_sub_nodes(sub: &Subscription) -> Result<(Vec<Node>, Vec<String>), String> {
+async fn fetch_sub_nodes(
+    state: &AppState,
+    sub: &Subscription,
+    via_proxy: bool,
+) -> Result<(Vec<Node>, Vec<String>), String> {
     let url = sub.url.trim().to_string();
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err("订阅地址需以 http:// 或 https:// 开头".to_string());
@@ -2882,20 +3239,47 @@ async fn fetch_sub_nodes(sub: &Subscription) -> Result<(Vec<Node>, Vec<String>),
     } else {
         Some(sub.user_agent.trim().to_string())
     };
+    let headers = sub.headers.trim().to_string();
+    parse_sub_headers(&headers)?;
+    let proxy = if via_proxy {
+        Some(
+            state
+                .proxy_endpoint()
+                .await
+                .ok_or_else(|| "未连接节点，无法通过代理更新订阅".to_string())?,
+        )
+    } else {
+        None
+    };
     let fetch_url = url.clone();
     let body = tokio::task::spawn_blocking(move || {
-        fetch_subscription_with_ua(&fetch_url, ua.as_deref())
+        fetch_subscription(&fetch_url, ua.as_deref(), &headers, proxy.as_deref())
     })
     .await
     .map_err(|e| format!("订阅任务失败: {e}"))??;
-    let (nodes, errors) = parse_import_text(&body, Some(sub.id.clone()));
-    let nodes = filter_alias(nodes, &sub.alias_filter)?;
+    let format = subscription_format_of(&sub.sub_type);
+    let (nodes, errors) = parse_import_text_with_format(&body, Some(sub.id.clone()), format);
+    let mut nodes = filter_alias(nodes, &sub.alias_filter)?;
+    if sub.pre_resolve {
+        let mut resolved: Vec<Node> = Vec::with_capacity(nodes.len());
+        let mut iter = nodes.into_iter();
+        loop {
+            let chunk: Vec<Node> = iter.by_ref().take(8).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            let out = futures::future::join_all(chunk.into_iter().map(preresolve_node)).await;
+            resolved.extend(out);
+        }
+        nodes = resolved;
+    }
     Ok((nodes, errors))
 }
 
 async fn update_subscription_inner(
     state: &AppState,
     id: &str,
+    via_proxy: bool,
 ) -> Result<ImportResult, String> {
     let sub = {
         let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
@@ -2906,8 +3290,13 @@ async fn update_subscription_inner(
             .cloned()
             .ok_or_else(|| "订阅分组不存在".to_string())?
     };
-    tracing::info!("正在更新订阅「{}」: {}", sub.remarks, sub.url);
-    let (nodes, errors) = fetch_sub_nodes(&sub).await?;
+    tracing::info!(
+        "正在更新订阅「{}」{}: {}",
+        sub.remarks,
+        if via_proxy { "（通过当前代理）" } else { "" },
+        sub.url
+    );
+    let (nodes, errors) = fetch_sub_nodes(state, &sub, via_proxy).await?;
     if nodes.is_empty() {
         let detail = errors
             .first()
@@ -2985,6 +3374,7 @@ async fn add_subscription(
     state: State<'_, AppState>,
     remarks: String,
     url: String,
+    sub: Option<Subscription>,
 ) -> Result<Snapshot, String> {
     let url = url.trim().to_string();
     if !url.starts_with("http://") && !url.starts_with("https://") {
@@ -2999,7 +3389,7 @@ async fn add_subscription(
         remarks = subscription_default_name(&url, index);
     }
     let id = format!("sub-{}", &hash_id(&format!("{url}-{}", now_ms()))[..12]);
-    let sub = Subscription {
+    let mut entry = Subscription {
         id: id.clone(),
         remarks: remarks.clone(),
         url,
@@ -3013,13 +3403,28 @@ async fn add_subscription(
         sub_type: String::new(),
         last_update: 0,
     };
+    if let Some(extra) = sub {
+        parse_sub_headers(&extra.headers)?;
+        if !extra.alias_filter.trim().is_empty() {
+            regex::Regex::new(extra.alias_filter.trim())
+                .map_err(|e| format!("别名正则过滤无效: {e}"))?;
+        }
+        entry.enabled = extra.enabled;
+        entry.auto_update_interval = extra.auto_update_interval;
+        entry.alias_filter = extra.alias_filter.trim().to_string();
+        entry.user_agent = extra.user_agent.trim().to_string();
+        entry.pre_resolve = extra.pre_resolve;
+        entry.headers = extra.headers.trim().to_string();
+        entry.memo = extra.memo.trim().to_string();
+        entry.sub_type = extra.sub_type.trim().to_string();
+    }
     {
         let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-        store.subscriptions.push(sub);
+        store.subscriptions.push(entry);
     }
     state.save();
     tracing::info!("已添加订阅分组「{remarks}」");
-    match update_subscription_inner(&state, &id).await {
+    match update_subscription_inner(&state, &id, false).await {
         Ok(result) => {
             tracing::info!("{}", result.message);
             Ok(build_snapshot(&state).await)
@@ -3041,6 +3446,7 @@ async fn edit_subscription(
         regex::Regex::new(sub.alias_filter.trim())
             .map_err(|e| format!("别名正则过滤无效: {e}"))?;
     }
+    parse_sub_headers(&sub.headers)?;
     let remarks = {
         let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         let target = store
@@ -3069,12 +3475,15 @@ async fn edit_subscription(
     Ok(build_snapshot(&state).await)
 }
 
-#[tauri::command]
-async fn update_subscription(state: State<'_, AppState>, id: String) -> Result<Snapshot, String> {
-    match update_subscription_inner(&state, &id).await {
+async fn update_subscription_command(
+    state: &AppState,
+    id: &str,
+    via_proxy: bool,
+) -> Result<Snapshot, String> {
+    match update_subscription_inner(state, id, via_proxy).await {
         Ok(result) => {
             tracing::info!("{}", result.message);
-            Ok(build_snapshot(&state).await)
+            Ok(build_snapshot(state).await)
         }
         Err(e) => {
             tracing::warn!("更新订阅失败: {e}");
@@ -3084,7 +3493,19 @@ async fn update_subscription(state: State<'_, AppState>, id: String) -> Result<S
 }
 
 #[tauri::command]
-async fn update_all_subscriptions(state: State<'_, AppState>) -> Result<String, String> {
+async fn update_subscription(state: State<'_, AppState>, id: String) -> Result<Snapshot, String> {
+    update_subscription_command(&state, &id, false).await
+}
+
+#[tauri::command]
+async fn update_subscription_via_proxy(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Snapshot, String> {
+    update_subscription_command(&state, &id, true).await
+}
+
+async fn update_all_subscriptions_inner(state: &AppState, via_proxy: bool) -> Result<String, String> {
     let ids: Vec<String> = {
         let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         store
@@ -3097,10 +3518,13 @@ async fn update_all_subscriptions(state: State<'_, AppState>) -> Result<String, 
     if ids.is_empty() {
         return Err("没有启用的订阅分组".to_string());
     }
+    if via_proxy && state.proxy_endpoint().await.is_none() {
+        return Err("未连接节点，无法通过代理更新订阅".to_string());
+    }
     let mut added = 0usize;
     let mut failed = Vec::new();
     for id in &ids {
-        match update_subscription_inner(&state, id).await {
+        match update_subscription_inner(state, id, via_proxy).await {
             Ok(result) => added += result.added,
             Err(e) => failed.push(e),
         }
@@ -3111,6 +3535,18 @@ async fn update_all_subscriptions(state: State<'_, AppState>) -> Result<String, 
     }
     tracing::info!("{message}");
     Ok(message)
+}
+
+#[tauri::command]
+async fn update_all_subscriptions(state: State<'_, AppState>) -> Result<String, String> {
+    update_all_subscriptions_inner(&state, false).await
+}
+
+#[tauri::command]
+async fn update_all_subscriptions_via_proxy(
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    update_all_subscriptions_inner(&state, true).await
 }
 
 #[tauri::command]
@@ -3733,6 +4169,132 @@ fn export_links_base64(state: State<'_, AppState>, ids: Vec<String>) -> Result<S
 }
 
 #[tauri::command]
+fn export_inner_links(state: State<'_, AppState>, ids: Vec<String>) -> Result<String, String> {
+    let nodes: Vec<Node> = {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        store
+            .nodes
+            .iter()
+            .filter(|n| ids.contains(&n.id))
+            .cloned()
+            .collect()
+    };
+    if nodes.is_empty() {
+        return Err("请先选择节点".to_string());
+    }
+    let text = inner_share::export_inner_links(&nodes)?;
+    tracing::info!("已导出 {} 条 v2rayN 内部分享链接", text.lines().count());
+    Ok(text)
+}
+
+#[tauri::command]
+async fn export_backup(state: State<'_, AppState>) -> Result<String, String> {
+    let store = {
+        let guard = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clone()
+    };
+    let path = backup::write_backup_file(
+        &state.data_dir,
+        &store,
+        env!("CARGO_PKG_VERSION"),
+        now_ms(),
+    )?;
+    tracing::info!(
+        "已导出配置备份（{} 个节点、{} 个订阅分组）到 {}",
+        store.nodes.len(),
+        store.subscriptions.len(),
+        path.display()
+    );
+    Ok(path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn list_backups(state: State<'_, AppState>) -> Result<Vec<backup::BackupFileView>, String> {
+    Ok(backup::list_backup_files(&state.data_dir))
+}
+
+#[tauri::command]
+async fn import_backup(
+    state: State<'_, AppState>,
+    path: String,
+    mode: String,
+) -> Result<backup::BackupImportView, String> {
+    let mode_norm = match mode.trim().to_ascii_lowercase().as_str() {
+        "merge" => "merge",
+        "overwrite" | "replace" => "overwrite",
+        other => return Err(format!("未知的恢复模式: {other}（支持 overwrite / merge）")),
+    };
+    let resolved = backup::resolve_backup_path(&state.data_dir, &path);
+    let bytes = fs::read(&resolved)
+        .map_err(|e| format!("读取备份文件失败（{}）: {e}", resolved.display()))?;
+    let (manifest, incoming) = backup::parse_backup_zip(&bytes)?;
+    if mode_norm == "overwrite" {
+        stop_conn(&state).await;
+    }
+    let (restored, stats) = {
+        let current = {
+            let guard = state.store.lock().unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
+        backup::restore_store(&current, incoming, mode_norm)?
+    };
+    let valid_ids: HashSet<String> = restored.nodes.iter().map(|n| n.id.clone()).collect();
+    {
+        let mut guard = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = restored;
+    }
+    state.save();
+    {
+        let mut latency = state.latency.lock().unwrap_or_else(|e| e.into_inner());
+        latency.retain(|id, _| valid_ids.contains(id));
+        let mut speed = state.speed.lock().unwrap_or_else(|e| e.into_inner());
+        speed.retain(|id, _| valid_ids.contains(id));
+    }
+    let message = if mode_norm == "overwrite" {
+        format!(
+            "已从备份恢复 {} 个节点、{} 个订阅分组（覆盖模式，设置已恢复；备份版本 {} / {}）",
+            stats.added_nodes, stats.added_subs, manifest.version, manifest.app_version
+        )
+    } else {
+        format!(
+            "已合并备份：新增 {} 个节点（跳过 {} 个重复）、{} 个订阅分组（跳过 {} 个重复），保留当前设置",
+            stats.added_nodes, stats.skipped_nodes, stats.added_subs, stats.skipped_subs
+        )
+    };
+    tracing::info!("{message}");
+    Ok(backup::BackupImportView {
+        mode: mode_norm.to_string(),
+        added_nodes: stats.added_nodes,
+        skipped_nodes: stats.skipped_nodes,
+        added_subs: stats.added_subs,
+        skipped_subs: stats.skipped_subs,
+        settings_restored: stats.settings_restored,
+        message,
+    })
+}
+
+#[tauri::command]
+fn list_connections(state: State<'_, AppState>) -> Vec<ConnectionView> {
+    state.connections.views()
+}
+
+#[tauri::command]
+fn close_connection(state: State<'_, AppState>, id: u64) -> bool {
+    let closed = state.connections.close(id);
+    if closed {
+        tracing::info!("已关闭连接 #{id}");
+    }
+    closed
+}
+
+#[tauri::command]
+fn close_all_connections(state: State<'_, AppState>) -> usize {
+    let closed = state.connections.close_all();
+    tracing::info!("已关闭 {closed} 个活动连接");
+    closed
+}
+
+#[tauri::command]
 async fn exit_app(app: tauri::AppHandle) -> Result<(), String> {
     if let Some(state) = app.try_state::<AppState>() {
         stop_conn(&state).await;
@@ -3758,7 +4320,7 @@ async fn auto_update_tick(state: &AppState) {
     };
     for (id, remarks) in due {
         tracing::info!("订阅「{remarks}」到达自动更新间隔（分钟），开始更新");
-        match update_subscription_inner(state, &id).await {
+        match update_subscription_inner(state, &id, false).await {
             Ok(result) => tracing::info!("{}", result.message),
             Err(e) => {
                 tracing::warn!("订阅「{remarks}」自动更新失败: {e}");
@@ -4211,6 +4773,19 @@ async fn update_settings(
         other => return Err(format!("未知的节点选择策略: {other}（支持 off / auto / balance）")),
     };
     settings.policy_group = settings.policy_group.trim().to_string();
+    settings.speed_test_url = settings.speed_test_url.trim().to_string();
+    if settings.speed_test_url.is_empty() {
+        settings.speed_test_url = default_speed_test_url();
+    }
+    probe::parse_speed_url(&settings.speed_test_url)?;
+    if !(1..=16).contains(&settings.speed_test_concurrency) {
+        return Err("测速并发数量需在 1-16 之间".to_string());
+    }
+    settings.udp_test_target = settings.udp_test_target.trim().to_string();
+    if settings.udp_test_target.is_empty() {
+        settings.udp_test_target = default_udp_test_target();
+    }
+    probe::parse_udp_target(&settings.udp_test_target)?;
     let log_to_file = settings.log_to_file;
     {
         let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
@@ -4227,30 +4802,14 @@ async fn update_settings(
     Ok(build_snapshot(&state).await)
 }
 
-#[tauri::command]
-async fn test_nodes(
-    state: State<'_, AppState>,
-    ids: Option<Vec<String>>,
-) -> Result<usize, String> {
-    let (candidates, settings) = {
-        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-        let selected: Vec<Node> = match &ids {
-            Some(list) => store
-                .nodes
-                .iter()
-                .filter(|n| list.contains(&n.id))
-                .cloned()
-                .collect(),
-            None => store.nodes.clone(),
-        };
-        (selected, store.settings.clone())
-    };
-    let supported: Vec<Node> = candidates.into_iter().filter(|n| n.supported).collect();
-    if supported.is_empty() {
-        return Err("没有可测速的节点".to_string());
-    }
-    let timeout = Duration::from_secs(settings.test_timeout_secs.clamp(1, 60));
-    let geo = geo_for_settings(&state, &settings).await;
+async fn start_node_tests(
+    state: &AppState,
+    supported: Vec<Node>,
+    settings: Settings,
+    geo: Option<Arc<GeoRules>>,
+    timeout: Duration,
+    mode: &'static str,
+) -> usize {
     let semaphore = Arc::new(Semaphore::new(MAX_LATENCY_CONCURRENCY));
     let mut started = 0usize;
     for node in supported {
@@ -4268,10 +4827,15 @@ async fn test_nodes(
         let semaphore = semaphore.clone();
         tokio::spawn(async move {
             let _permit = semaphore.acquire_owned().await.ok();
-            let result = measure_node(&node, &settings, timeout, geo).await;
+            let result = if mode == "udp" {
+                measure_udp_node(&node, &settings, timeout, geo).await
+            } else {
+                measure_node(&node, &settings, timeout, geo).await
+            };
+            let label = if mode == "udp" { "UDP 延迟" } else { "延迟" };
             let entry = match result {
                 Ok(ms) => {
-                    tracing::info!("节点「{}」延迟 {} ms", node.name, ms);
+                    tracing::info!("节点「{}」{} {} ms", node.name, label, ms);
                     LatencyResult {
                         id: node.id.clone(),
                         ok: true,
@@ -4281,7 +4845,7 @@ async fn test_nodes(
                     }
                 }
                 Err(e) => {
-                    tracing::warn!("节点「{}」测速失败: {}", node.name, e);
+                    tracing::warn!("节点「{}」{}测试失败: {}", node.name, label, e);
                     LatencyResult {
                         id: node.id.clone(),
                         ok: false,
@@ -4302,13 +4866,203 @@ async fn test_nodes(
         });
     }
     if started > 0 {
+        let target = if mode == "udp" {
+            settings.udp_test_target.clone()
+        } else {
+            settings.test_url.clone()
+        };
         tracing::info!(
-            "开始测速 {started} 个节点（{}，超时 {}s）",
-            settings.test_url,
+            "开始{}测试 {started} 个节点（{}，超时 {}s）",
+            if mode == "udp" { " UDP 延迟" } else { "真连接延迟" },
+            target,
             timeout.as_secs()
         );
     }
+    started
+}
+
+async fn start_speed_tests(
+    state: &AppState,
+    supported: Vec<Node>,
+    settings: Settings,
+    geo: Option<Arc<GeoRules>>,
+    target: probe::SpeedTarget,
+    concurrency: usize,
+    timeout: Duration,
+) -> Result<usize, String> {
+    if supported.is_empty() {
+        return Err("没有可测速的节点".to_string());
+    }
+    let semaphore = Arc::new(Semaphore::new(MAX_SPEED_NODE_CONCURRENCY));
+    let mut started = 0usize;
+    for node in supported {
+        {
+            let mut testing = state.testing.lock().unwrap_or_else(|e| e.into_inner());
+            if !testing.insert(node.id.clone()) {
+                continue;
+            }
+        }
+        started += 1;
+        let speed = state.speed.clone();
+        let testing = state.testing.clone();
+        let settings = settings.clone();
+        let geo = geo.clone();
+        let semaphore = semaphore.clone();
+        let target = target.clone();
+        tokio::spawn(async move {
+            let _permit = semaphore.acquire_owned().await.ok();
+            let result = measure_speed_node(&node, &settings, geo, &target, concurrency, timeout).await;
+            let entry = match result {
+                Ok((mbps, bytes, elapsed_ms)) => {
+                    tracing::info!(
+                        "节点「{}」速度 {:.2} MB/s（{} 字节 / {} ms，{} 并发）",
+                        node.name,
+                        mbps,
+                        bytes,
+                        elapsed_ms,
+                        concurrency
+                    );
+                    SpeedResult {
+                        id: node.id.clone(),
+                        ok: true,
+                        mbps: Some(mbps),
+                        bytes,
+                        elapsed_ms,
+                        error: None,
+                        ts: now_ms(),
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("节点「{}」速度测试失败: {}", node.name, e);
+                    SpeedResult {
+                        id: node.id.clone(),
+                        ok: false,
+                        mbps: None,
+                        bytes: 0,
+                        elapsed_ms: 0,
+                        error: Some(e),
+                        ts: now_ms(),
+                    }
+                }
+            };
+            speed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(node.id.clone(), entry);
+            testing
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&node.id);
+        });
+    }
+    if started > 0 {
+        tracing::info!(
+            "开始速度测试 {started} 个节点（{} 并发，{}）",
+            concurrency,
+            target.host
+        );
+    }
     Ok(started)
+}
+
+fn select_test_candidates(store: &Store, ids: &Option<Vec<String>>) -> Vec<Node> {
+    match ids {
+        Some(list) => store
+            .nodes
+            .iter()
+            .filter(|n| list.contains(&n.id) && n.supported)
+            .cloned()
+            .collect(),
+        None => store.nodes.iter().filter(|n| n.supported).cloned().collect(),
+    }
+}
+
+#[tauri::command]
+async fn test_nodes(
+    state: State<'_, AppState>,
+    ids: Option<Vec<String>>,
+) -> Result<usize, String> {
+    let (supported, settings) = {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        (select_test_candidates(&store, &ids), store.settings.clone())
+    };
+    if supported.is_empty() {
+        return Err("没有可测速的节点".to_string());
+    }
+    let timeout = Duration::from_secs(settings.test_timeout_secs.clamp(1, 60));
+    let geo = geo_for_settings(&state, &settings).await;
+    Ok(start_node_tests(&state, supported, settings, geo, timeout, "latency").await)
+}
+
+#[tauri::command]
+async fn test_udp(
+    state: State<'_, AppState>,
+    ids: Option<Vec<String>>,
+) -> Result<usize, String> {
+    let (supported, settings) = {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        (select_test_candidates(&store, &ids), store.settings.clone())
+    };
+    if supported.is_empty() {
+        return Err("没有可测试的节点".to_string());
+    }
+    probe::parse_udp_target(&settings.udp_test_target)?;
+    let timeout = Duration::from_secs(settings.test_timeout_secs.clamp(1, 60));
+    let geo = geo_for_settings(&state, &settings).await;
+    Ok(start_node_tests(&state, supported, settings, geo, timeout, "udp").await)
+}
+
+#[tauri::command]
+async fn test_speed(
+    state: State<'_, AppState>,
+    ids: Option<Vec<String>>,
+    concurrency: Option<u32>,
+    url: Option<String>,
+) -> Result<usize, String> {
+    let (supported, settings) = {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        (select_test_candidates(&store, &ids), store.settings.clone())
+    };
+    if supported.is_empty() {
+        return Err("没有可测速的节点".to_string());
+    }
+    let url = url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| settings.speed_test_url.clone());
+    let target = probe::parse_speed_url(&url)?;
+    let concurrency = concurrency
+        .unwrap_or(settings.speed_test_concurrency)
+        .clamp(1, 16) as usize;
+    let timeout = Duration::from_secs(settings.test_timeout_secs.clamp(1, 60));
+    let geo = geo_for_settings(&state, &settings).await;
+    start_speed_tests(&state, supported, settings, geo, target, concurrency, timeout).await
+}
+
+#[tauri::command]
+async fn test_policy_group(
+    state: State<'_, AppState>,
+    mode: Option<String>,
+) -> Result<usize, String> {
+    let (supported, settings) = {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            policy_candidates(&store.nodes, &store.settings),
+            store.settings.clone(),
+        )
+    };
+    if supported.is_empty() {
+        return Err("策略分组内没有可用节点".to_string());
+    }
+    let timeout = Duration::from_secs(settings.test_timeout_secs.clamp(1, 60));
+    let geo = geo_for_settings(&state, &settings).await;
+    if mode.as_deref() == Some("speed") {
+        let target = probe::parse_speed_url(&settings.speed_test_url)?;
+        let concurrency = settings.speed_test_concurrency.clamp(1, 16) as usize;
+        start_speed_tests(&state, supported, settings, geo, target, concurrency, timeout).await
+    } else {
+        Ok(start_node_tests(&state, supported, settings, geo, timeout, "latency").await)
+    }
 }
 
 #[tauri::command]
@@ -4756,9 +5510,21 @@ pub fn run() {
             remove_invalid_nodes,
             sort_nodes_by_delay,
             test_tcping,
+            test_udp,
+            test_speed,
+            test_policy_group,
+            update_subscription_via_proxy,
+            update_all_subscriptions_via_proxy,
             export_node_config,
             export_node_config_to_file,
             export_links_base64,
+            export_inner_links,
+            export_backup,
+            list_backups,
+            import_backup,
+            list_connections,
+            close_connection,
+            close_all_connections,
             qr_svg,
             exit_app,
             check_update,
@@ -4785,6 +5551,7 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use v2rayn_core::Socks5Server;
 
     const VLESS: &str = "vless://11111111-2222-3333-4444-555555555555@example.com:443?encryption=none&security=tls&sni=example.com&type=ws&host=example.com&path=%2Fws%3Fed%3D2048#Tokyo-01";
     const TROJAN: &str = "trojan://secret-pass@trojan.example.com:443?security=tls&type=ws&path=%2Ftr#Trojan-01";
@@ -5050,6 +5817,9 @@ proxies:
         assert!(store.settings.routing_rules.contains("domain:cn,direct"));
         assert_eq!(store.settings.routing_mode, "bypass");
         assert!(!store.settings.tun_enabled);
+        assert_eq!(store.settings.speed_test_url, "https://speed.cloudflare.com/__down?bytes=10000000");
+        assert_eq!(store.settings.speed_test_concurrency, 4);
+        assert_eq!(store.settings.udp_test_target, "dns:8.8.8.8");
     }
 
     #[test]
@@ -5573,5 +6343,350 @@ proxies:
         let node = node_from_link(&link, None);
         let ms = tcping_node(&node, Duration::from_secs(2)).await.unwrap();
         assert!(ms < 1000, "got {ms}ms");
+    }
+
+    #[test]
+    fn parse_sub_headers_validates_json() {
+        assert!(parse_sub_headers("").unwrap().is_empty());
+        let headers = parse_sub_headers(r#"{"X-hwid":"dev-1","X-Count":3}"#).unwrap();
+        assert_eq!(
+            headers,
+            vec![
+                ("X-Count".to_string(), "3".to_string()),
+                ("X-hwid".to_string(), "dev-1".to_string())
+            ]
+        );
+        assert!(parse_sub_headers("not json").is_err());
+        assert!(parse_sub_headers("[1,2]").is_err());
+        assert!(parse_sub_headers(r#"{"Bad Header":"x"}"#).is_err());
+        assert!(parse_sub_headers(r#"{"X-Test":"a\r\nb"}"#).is_err());
+        assert!(parse_sub_headers(r#"{"X-Test":{"nested":1}}"#).is_err());
+    }
+
+    #[test]
+    fn subscription_formats_select_explicit_parsers() {
+        assert_eq!(subscription_format_of(""), SubscriptionFormat::Auto);
+        assert_eq!(subscription_format_of("V2rayN"), SubscriptionFormat::Auto);
+        assert_eq!(subscription_format_of("Clash"), SubscriptionFormat::Clash);
+        assert_eq!(subscription_format_of("sing-box"), SubscriptionFormat::SingBox);
+        assert_eq!(subscription_format_of("原样"), SubscriptionFormat::Plain);
+
+        let clash = "proxies:\n  - name: c1\n    type: vless\n    server: clash.example.com\n    port: 443\n    uuid: 11111111-2222-3333-4444-555555555555\n    network: ws\n    tls: true\n    servername: clash.example.com\n    ws-opts:\n      path: /ws\n";
+        let (nodes, errors) =
+            parse_import_text_with_format(clash, Some("sub".into()), SubscriptionFormat::Clash);
+        assert!(errors.is_empty(), "errors={errors:?}");
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].server, "clash.example.com");
+        assert!(nodes[0].supported);
+
+        let (nodes, errors) = parse_import_text_with_format(
+            &format!("{VLESS}\n{TROJAN}"),
+            None,
+            SubscriptionFormat::Plain,
+        );
+        assert!(errors.is_empty());
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].name, "Tokyo-01");
+
+        // Explicit clash parser rejects a plain link list instead of silently auto-detecting.
+        let (nodes, errors) =
+            parse_import_text_with_format(VLESS, None, SubscriptionFormat::Clash);
+        assert!(nodes.is_empty());
+        assert!(!errors.is_empty());
+    }
+
+    #[tokio::test]
+    async fn preresolve_node_rewrites_domain_and_keeps_sni_host() {
+        let link = "vless://11111111-2222-3333-4444-555555555555@localhost:443?encryption=none&security=tls&type=ws&path=%2Fws#Local-01";
+        let node = node_from_link(link, Some("sub-1".into()));
+        assert_eq!(node.server, "localhost");
+        let resolved = preresolve_node(node).await;
+        assert_eq!(resolved.server, "127.0.0.1");
+        assert!(resolved.supported, "error: {:?}", resolved.error);
+        assert_eq!(resolved.tls, true);
+        assert_eq!(resolved.sni.as_deref(), Some("localhost"));
+        assert_eq!(resolved.ws_host.as_deref(), Some("localhost"));
+        assert_eq!(resolved.name, "Local-01");
+        assert_eq!(resolved.source.as_deref(), Some("sub-1"));
+
+        let ip_link = "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?encryption=none&security=tls&type=ws&path=%2Fws#IP-01";
+        let ip_node = node_from_link(ip_link, None);
+        let unchanged = preresolve_node(ip_node).await;
+        assert_eq!(unchanged.server, "1.2.3.4");
+    }
+
+    async fn spawn_tcp_dns_server() -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut len_buf = [0u8; 2];
+                    if stream.read_exact(&mut len_buf).await.is_err() {
+                        return;
+                    }
+                    let len = u16::from_be_bytes(len_buf) as usize;
+                    let mut query = vec![0u8; len];
+                    if stream.read_exact(&mut query).await.is_err() {
+                        return;
+                    }
+                    let mut resp = vec![0u8; 12];
+                    resp[0] = query[0];
+                    resp[1] = query[1];
+                    resp[2] = 0x81;
+                    resp[3] = 0x80;
+                    let mut out = Vec::new();
+                    out.extend_from_slice(&(resp.len() as u16).to_be_bytes());
+                    out.extend_from_slice(&resp);
+                    let _ = stream.write_all(&out).await;
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn measure_udp_node_reports_dns_rtt() {
+        use v2rayn_core::mock_worker::{MockWorker, MockWorkerConfig};
+        let dns_addr = spawn_tcp_dns_server().await;
+        let mut config = MockWorkerConfig::new(VLESS_UUID);
+        config.dns_upstream = Some(dns_addr);
+        let worker = MockWorker::bind("127.0.0.1:0", config).await.unwrap();
+        let worker_port = worker.local_addr().port();
+        worker.spawn();
+        let (node, mut settings) = mock_latency_node(worker_port, 0, "UDP-Node").await;
+        settings.udp_test_target = format!("dns:127.0.0.1:53");
+        let ms = measure_udp_node(&node, &settings, Duration::from_secs(5), None)
+            .await
+            .unwrap();
+        assert!(ms < 2000, "got {ms}ms");
+
+        let (bad_node, mut bad_settings) = mock_latency_node(worker_port, 0, "Bad").await;
+        bad_settings.udp_test_target = "ntp:pool.ntp.org".to_string();
+        assert!(measure_udp_node(&bad_node, &bad_settings, Duration::from_secs(5), None)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn measure_speed_node_downloads_multiple_streams() {
+        use v2rayn_core::mock_worker::{MockWorker, MockWorkerConfig};
+        const BODY_LEN: usize = 1024 * 1024;
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {BODY_LEN}\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes();
+        response.extend(std::iter::repeat(b'x').take(BODY_LEN));
+        let leaked: &'static [u8] = Box::leak(response.into_boxed_slice());
+        let (http_port, counts) = spawn_test_http_server(Some(leaked)).await;
+        let worker = MockWorker::bind("127.0.0.1:0", MockWorkerConfig::new(VLESS_UUID))
+            .await
+            .unwrap();
+        let worker_port = worker.local_addr().port();
+        worker.spawn();
+        let (node, settings) = mock_latency_node(worker_port, http_port, "Speed-Node").await;
+        let target = probe::parse_speed_url(&format!("http://127.0.0.1:{http_port}/speed.bin")).unwrap();
+        let (mbps, bytes, elapsed_ms) =
+            measure_speed_node(&node, &settings, None, &target, 2, Duration::from_secs(5))
+                .await
+                .unwrap();
+        assert_eq!(bytes, (BODY_LEN * 2) as u64, "two concurrent streams should each download the body");
+        assert!(mbps > 0.0, "mbps={mbps}");
+        assert!(elapsed_ms > 0);
+        assert_eq!(counts.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn mixed_inbound_tracks_and_closes_connections() {
+        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = echo.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if stream.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let registry = Arc::new(ConnectionRegistry::new());
+        let server = http_inbound::MixedServer::new(
+            listener,
+            Arc::new(v2rayn_core::DirectOutbound::default()),
+            registry.clone(),
+            "Test-Node".to_string(),
+            "node-1".to_string(),
+            None,
+        );
+        tokio::spawn(async move {
+            let _ = server.run_with_shutdown(std::future::pending::<()>()).await;
+        });
+
+        // HTTP CONNECT through the mixed inbound.
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        client
+            .write_all(
+                format!("CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\nHost: 127.0.0.1:{echo_port}\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut buf = [0u8; 512];
+        let n = client.read(&mut buf).await.unwrap();
+        let head = String::from_utf8_lossy(&buf[..n]);
+        assert!(head.starts_with("HTTP/1.1 200"), "head={head}");
+        client.write_all(b"ping-http").await.unwrap();
+        let mut echoed = [0u8; 9];
+        client.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"ping-http");
+
+        // SOCKS5 CONNECT through the mixed inbound.
+        let mut socks = TcpStream::connect(proxy_addr).await.unwrap();
+        socks.write_all(&[5, 1, 0]).await.unwrap();
+        let mut method = [0u8; 2];
+        socks.read_exact(&mut method).await.unwrap();
+        assert_eq!(method, [5, 0]);
+        socks
+            .write_all(&[5, 1, 0, 1, 127, 0, 0, 1, (echo_port >> 8) as u8, (echo_port & 0xff) as u8])
+            .await
+            .unwrap();
+        let mut reply = [0u8; 10];
+        socks.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[0..2], [5, 0]);
+        socks.write_all(b"socks-ok").await.unwrap();
+        let mut echoed = [0u8; 8];
+        socks.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"socks-ok");
+
+        let views = registry.views();
+        assert_eq!(views.len(), 2, "views={views:?}");
+        let http_conn = views.iter().find(|v| v.protocol == "http-connect").unwrap();
+        assert_eq!(http_conn.node, "Test-Node");
+        assert_eq!(http_conn.node_id, "node-1");
+        assert_eq!(http_conn.target, format!("127.0.0.1:{echo_port}"));
+        assert!(http_conn.source.starts_with("127.0.0.1:"));
+        assert!(http_conn.up >= 9);
+        assert!(http_conn.down >= 9);
+        let socks_conn = views.iter().find(|v| v.protocol == "socks5").unwrap();
+        assert!(socks_conn.up >= 8);
+        assert!(socks_conn.down >= 8);
+
+        assert!(registry.close(http_conn.id));
+        let mut tmp = [0u8; 16];
+        let closed = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match client.read(&mut tmp).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => continue,
+                }
+            }
+        })
+        .await;
+        assert!(closed.is_ok(), "closing the connection should end the tunnel");
+        let gone = tokio::time::timeout(Duration::from_secs(3), async {
+            while registry.count() > 1 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(gone.is_ok(), "closed connection should be removed from the registry");
+        assert!(registry.close(socks_conn.id));
+        let gone = tokio::time::timeout(Duration::from_secs(3), async {
+            while registry.count() > 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(gone.is_ok());
+    }
+
+    #[tokio::test]
+    async fn fetch_subscription_via_local_proxy_sends_custom_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_task = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { break };
+                let seen = seen_task.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        let Ok(n) = stream.read(&mut tmp).await else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    seen.lock().unwrap().push(String::from_utf8_lossy(&buf).to_string());
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    let body = "vless://11111111-2222-3333-4444-555555555555@proxy.example.com:443?encryption=none&security=tls&type=ws&path=%2Fws#ViaProxy";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        let registry = Arc::new(ConnectionRegistry::new());
+        let server = http_inbound::MixedServer::new(
+            proxy_listener,
+            Arc::new(v2rayn_core::DirectOutbound::default()),
+            registry.clone(),
+            "Proxy-Node".to_string(),
+            "node-1".to_string(),
+            None,
+        );
+        tokio::spawn(async move {
+            let _ = server.run_with_shutdown(std::future::pending::<()>()).await;
+        });
+
+        let url = format!("http://127.0.0.1:{target_port}/sub");
+        let proxy = format!("http://127.0.0.1:{proxy_port}");
+        let fetch_task = tokio::task::spawn_blocking(move || {
+            fetch_subscription(&url, Some("CustomUA/1.0"), r#"{"X-hwid":"dev-9"}"#, Some(&proxy))
+        });
+        let active = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let views = registry.views();
+                if !views.is_empty() {
+                    return views;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("proxy connection should be registered while the fetch is in flight");
+        assert_eq!(active[0].node, "Proxy-Node");
+        assert_eq!(active[0].protocol, "http");
+        assert_eq!(active[0].target, format!("127.0.0.1:{target_port}"));
+        let body = fetch_task.await.unwrap().unwrap();
+        assert!(body.contains("proxy.example.com"), "body={body}");
+        let request = seen.lock().unwrap().clone().join("\n");
+        assert!(request.starts_with("GET /sub HTTP/1.1"), "request={request}");
+        assert!(request.to_lowercase().contains("user-agent: customua/1.0"), "request={request}");
+        assert!(request.to_lowercase().contains("x-hwid: dev-9"), "request={request}");
     }
 }

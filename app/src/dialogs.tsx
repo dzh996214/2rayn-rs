@@ -434,20 +434,16 @@ export function SubEditDialog({
   const [aliasFilter, setAliasFilter] = useState(sub?.alias_filter ?? "");
   const [userAgent, setUserAgent] = useState(sub?.user_agent ?? "");
   const [preResolve, setPreResolve] = useState(sub?.pre_resolve ?? false);
+  const [headers, setHeaders] = useState(sub?.headers ?? "");
   const [memo, setMemo] = useState(sub?.memo ?? "");
   const [saving, setSaving] = useState(false);
 
   const typeOptions = [
-    { value: "V2rayN", label: "V2rayN" },
+    { value: "V2rayN", label: "V2rayN（原样解析链接）" },
+    { value: "原样", label: "原样解析（链接列表）" },
     { value: "Clash", label: "Clash" },
     { value: "Sing-box", label: "Sing-box" },
     { value: "通用", label: "通用（自动识别）" },
-  ];
-  const convertOptions = [
-    { value: "none", label: "不转换" },
-    { value: "v2rayn", label: "V2rayN" },
-    { value: "clash", label: "Clash" },
-    { value: "sing-box", label: "Sing-box" },
   ];
 
   const save = async () => {
@@ -467,7 +463,7 @@ export function SubEditDialog({
         alias_filter: aliasFilter.trim(),
         user_agent: userAgent.trim(),
         pre_resolve: preResolve,
-        headers: sub?.headers ?? "",
+        headers: headers.trim(),
         memo: memo.trim(),
         sub_type: subType,
         last_update: sub?.last_update ?? 0,
@@ -476,7 +472,7 @@ export function SubEditDialog({
         await api.editSubscription(payload);
         toast("ok", "订阅分组已修改");
       } else {
-        await api.addSubscription(payload.remarks, payload.url);
+        await api.addSubscription(payload);
         toast("ok", "订阅分组已添加");
       }
       await refresh();
@@ -527,20 +523,30 @@ export function SubEditDialog({
       <FormRow label="别名正则过滤" hint="仅保留别名匹配该正则的节点，留空不过滤">
         <input className="tbx" value={aliasFilter} onChange={(e) => setAliasFilter(e.target.value)} placeholder="如 香港|HK" />
       </FormRow>
-      <FormRow label="订阅转换目标类型">
-        <Combo value="none" options={convertOptions} onChange={() => {}} width={220} disabled />
+      <FormRow
+        label="订阅转换目标类型"
+        hint="按所选类型解析订阅内容（复用内置解析器）：Clash / Sing-box / 原样解析链接列表 / 通用自动识别"
+      >
+        <Combo value={subType} options={typeOptions} onChange={setSubType} width={240} />
       </FormRow>
       <FormRow label="User Agent (可选)">
         <input className="tbx" value={userAgent} onChange={(e) => setUserAgent(e.target.value)} placeholder="v2rayN-Rust" />
       </FormRow>
-      <FormRow label="预解析节点域名">
+      <FormRow label="预解析节点域名" hint="更新订阅时把节点域名解析为 IP 保存（保留原 Host / SNI，连接时无需再解析）">
         <label className="checkbox">
-          <input type="checkbox" checked={preResolve} onChange={(e) => setPreResolve(e.target.checked)} disabled />
-          <span>当前版本不支持预解析</span>
+          <input type="checkbox" checked={preResolve} onChange={(e) => setPreResolve(e.target.checked)} />
+          <span>导入时预解析节点域名为 IP</span>
         </label>
       </FormRow>
       <FormRow label="HTTP 请求头 (JSON)" hint="可选，示例：{&quot;X-hwid&quot;: &quot;my_device&quot;}">
-        <textarea className="tbx" rows={2} value="" disabled placeholder="当前版本不支持自定义请求头" />
+        <textarea
+          className="tbx mono"
+          rows={2}
+          value={headers}
+          onChange={(e) => setHeaders(e.target.value)}
+          placeholder='{"X-hwid": "my_device"}'
+          spellCheck={false}
+        />
       </FormRow>
       <FormRow label="备注备忘">
         <input className="tbx" value={memo} onChange={(e) => setMemo(e.target.value)} placeholder="备注备忘" />

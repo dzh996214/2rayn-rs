@@ -56,6 +56,7 @@ interface Row {
   delayVal: string;
   testing: boolean;
   speedVal: string;
+  speedTitle: string;
   ipInfo: string;
   todayUp: string;
   todayDown: string;
@@ -69,6 +70,7 @@ function buildRow(
   subNames: Map<string, string>,
 ): Row {
   const lat = snap.latency[node.id];
+  const speed = snap.speed?.[node.id];
   const traffic = snap.node_traffic[node.id];
   const testing = snap.testing.includes(node.id);
   const delayFailed = !!lat && (!lat.ok || lat.ms == null || lat.ms === 0);
@@ -88,7 +90,12 @@ function buildRow(
     delayFailed,
     delayVal,
     testing,
-    speedVal: "",
+    speedVal: speed ? (speed.ok && speed.mbps != null ? speed.mbps.toFixed(2) : "0") : "",
+    speedTitle: speed
+      ? speed.ok
+        ? `下载 ${humanBytes(speed.bytes)} / ${speed.elapsed_ms} ms`
+        : speed.error ?? "测速失败"
+      : "",
     ipInfo: node.preferred_ip ? `${node.preferred_ip}` : "",
     todayUp: humanBytes(traffic?.today_up ?? 0),
     todayDown: humanBytes(traffic?.today_down ?? 0),
@@ -278,6 +285,46 @@ export function ProfilesView({
     [refresh, toast],
   );
 
+  const testSpeed = useCallback(
+    async (ids: string[]) => {
+      try {
+        const count = await api.testSpeed(ids);
+        await refresh();
+        toast("info", `开始速度测试 ${count} 个节点`);
+      } catch (e) {
+        toast("err", errorText(e));
+      }
+    },
+    [refresh, toast],
+  );
+
+  const testUdp = useCallback(
+    async (ids: string[]) => {
+      try {
+        const count = await api.testUdp(ids);
+        await refresh();
+        toast("info", `开始 UDP 延迟测试 ${count} 个节点`);
+      } catch (e) {
+        toast("err", errorText(e));
+      }
+    },
+    [refresh, toast],
+  );
+
+  const copyInnerShareLinks = useCallback(
+    async (ids: string[]) => {
+      if (ids.length === 0) return;
+      try {
+        const text = await api.exportInnerLinks(ids);
+        const ok = await copyText(text);
+        toast(ok ? "ok" : "err", ok ? "已复制 v2rayN 内部分享链接至剪贴板" : "复制到剪贴板失败");
+      } catch (e) {
+        toast("err", errorText(e));
+      }
+    },
+    [toast],
+  );
+
   const targetIds = useCallback(
     (preferred?: string[]) => {
       if (preferred && preferred.length > 0) return preferred;
@@ -422,8 +469,19 @@ export function ProfilesView({
           disabled: !anySelected,
           onClick: () => void testRealPing(ids),
         },
-        { key: "speed", label: "测试速度 (多选)", shortcut: "Ctrl+T", disabled: true, title: "当前版本暂不支持测速" },
-        { key: "udp", label: "测试 UDP 延迟 (多选)", disabled: true, title: "当前版本暂不支持 UDP 测试" },
+        {
+          key: "speed",
+          label: "测试速度 (多选)",
+          shortcut: "Ctrl+T",
+          disabled: !anySelected,
+          onClick: () => void testSpeed(ids),
+        },
+        {
+          key: "udp",
+          label: "测试 UDP 延迟 (多选)",
+          disabled: !anySelected,
+          onClick: () => void testUdp(ids),
+        },
         { key: "sortResult", label: "按测试结果排序", disabled: !hasLatency, onClick: () => void sortByDelay() },
         { key: "s2", separator: true },
         { key: "moveGroup", label: "移至订阅分组", submenu: subMenu },
@@ -484,7 +542,11 @@ export function ProfilesView({
               label: "导出分享链接至剪贴板 (多选) Base64 编码",
               onClick: () => void copyShareLinks(ids, true),
             },
-            { key: "inner", label: "导出 v2rayN 内部分享链接至剪贴板 (多选)", disabled: true, title: "当前版本暂不支持" },
+            {
+              key: "inner",
+              label: "导出 v2rayN 内部分享链接至剪贴板 (多选)",
+              onClick: () => void copyInnerShareLinks(ids),
+            },
           ],
         },
         { key: "s4", separator: true },
@@ -516,10 +578,13 @@ export function ProfilesView({
       sortByDelay,
       testTcping,
       testRealPing,
+      testSpeed,
+      testUdp,
       moveNode,
       onShare,
       exportFullConfig,
       copyShareLinks,
+      copyInnerShareLinks,
     ],
   );
 
@@ -588,6 +653,10 @@ export function ProfilesView({
         case "r":
           e.preventDefault();
           if (ids.length) void testRealPing(ids);
+          break;
+        case "t":
+          e.preventDefault();
+          if (ids.length) void testSpeed(ids);
           break;
         case "e":
           e.preventDefault();
@@ -671,6 +740,11 @@ export function ProfilesView({
       const count = await api.testTcping(visibleRows.map((r) => r.node.id));
       toast("info", `开始 Tcping 测试 ${count} 个节点`);
     });
+  };
+
+  const testAllVisibleSpeed = () => {
+    if (visibleRows.length === 0) return;
+    void testSpeed(visibleRows.map((r) => r.node.id));
   };
 
   const gridCols = COLUMNS.map((c) => colWidths[c.key] ?? c.width);
@@ -771,6 +845,14 @@ export function ProfilesView({
         >
           <Icon name="building_ping" />
         </button>
+        <button
+          type="button"
+          className="icon-btn"
+          title="测速（多线程下载测速，Ctrl+T）"
+          onClick={testAllVisibleSpeed}
+        >
+          <Icon name="Download" />
+        </button>
       </div>
 
       <div
@@ -862,7 +944,7 @@ export function ProfilesView({
                 <td className="delay" style={{ color: delayColor(row) }}>
                   {row.testing ? "…" : row.delayVal}
                 </td>
-                <td>{row.speedVal}</td>
+                <td title={row.speedTitle}>{row.speedVal}</td>
                 <td title={row.ipInfo}>{row.ipInfo}</td>
                 <td className="num">{row.todayUp}</td>
                 <td className="num">{row.todayDown}</td>

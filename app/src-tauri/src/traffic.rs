@@ -50,6 +50,50 @@ pub fn datetime_string(ts_ms: u64) -> String {
     format!("{} {h:02}:{mi:02}:{s:02}.{ms:03}", date_string(ts_ms))
 }
 
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + d as u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe as i64 - 719468
+}
+
+/// Adds `delta` days to a `YYYY-MM-DD` date string.
+pub fn add_days(date: &str, delta: i64) -> String {
+    let mut parts = date.split('-');
+    let y: i64 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(1970);
+    let m: u32 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let d: u32 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let days = days_from_civil(y, m, d) + delta;
+    let (ny, nm, nd) = civil_from_days(days);
+    format!("{ny:04}-{nm:02}-{nd:02}")
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DayTraffic {
+    #[serde(default)]
+    pub date: String,
+    #[serde(default)]
+    pub proxy_up: u64,
+    #[serde(default)]
+    pub proxy_down: u64,
+    #[serde(default)]
+    pub direct_up: u64,
+    #[serde(default)]
+    pub direct_down: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DayTrafficView {
+    pub date: String,
+    pub proxy_up: u64,
+    pub proxy_down: u64,
+    pub direct_up: u64,
+    pub direct_down: u64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NodeTraffic {
     #[serde(default)]
@@ -78,6 +122,8 @@ struct TrafficFile {
     down_total: u64,
     #[serde(default)]
     nodes: HashMap<String, NodeTraffic>,
+    #[serde(default)]
+    days: HashMap<String, DayTraffic>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -143,6 +189,18 @@ impl TrafficStats {
                 node.today_down = 0;
             }
         }
+        if !file.days.contains_key(&today) && (file.today_up > 0 || file.today_down > 0) {
+            file.days.insert(
+                today.clone(),
+                DayTraffic {
+                    date: today.clone(),
+                    proxy_up: file.today_up,
+                    proxy_down: file.today_down,
+                    direct_up: 0,
+                    direct_down: 0,
+                },
+            );
+        }
         Self {
             path,
             file: Mutex::new(file),
@@ -191,6 +249,28 @@ impl TrafficStats {
         file.today_down += down;
         file.up_total += up;
         file.down_total += down;
+        {
+            let day = file
+                .days
+                .entry(today.clone())
+                .or_insert_with(|| DayTraffic {
+                    date: today.clone(),
+                    ..DayTraffic::default()
+                });
+            if direct {
+                day.direct_up += up;
+                day.direct_down += down;
+            } else {
+                day.proxy_up += up;
+                day.proxy_down += down;
+            }
+            if file.days.len() > 40 {
+                let mut dates: Vec<String> = file.days.keys().cloned().collect();
+                dates.sort();
+                let cutoff = dates[dates.len() - 40].clone();
+                file.days.retain(|date, _| *date >= cutoff);
+            }
+        }
         if let Some(id) = node {
             let entry = file.nodes.entry(id.to_string()).or_insert_with(|| NodeTraffic {
                 date: today.clone(),
@@ -264,6 +344,25 @@ impl TrafficStats {
             direct_speed_up: sample.direct_speed_up,
             direct_speed_down: sample.direct_speed_down,
         }
+    }
+
+    /// Last 7 days (oldest first, today last) of proxy/direct traffic, zero-filled for missing days.
+    pub fn history_views(&self) -> Vec<DayTrafficView> {
+        let today = date_string(now_ms());
+        let file = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::with_capacity(7);
+        for offset in (0..7).rev() {
+            let date = add_days(&today, -offset);
+            let day = file.days.get(&date);
+            out.push(DayTrafficView {
+                date: date.clone(),
+                proxy_up: day.map(|d| d.proxy_up).unwrap_or(0),
+                proxy_down: day.map(|d| d.proxy_down).unwrap_or(0),
+                direct_up: day.map(|d| d.direct_up).unwrap_or(0),
+                direct_down: day.map(|d| d.direct_down).unwrap_or(0),
+            });
+        }
+        out
     }
 
     pub fn node_views(&self) -> HashMap<String, NodeTrafficView> {
@@ -433,6 +532,36 @@ mod tests {
         let reloaded = TrafficStats::load(path.clone());
         assert_eq!(reloaded.view().total_up, 160);
         assert_eq!(reloaded.node_views()["node-1"].down_total, 225);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn records_daily_proxy_direct_history() {
+        assert_eq!(add_days("2026-12-31", 1), "2027-01-01");
+        assert_eq!(add_days("2026-03-01", -1), "2026-02-28");
+        assert_eq!(add_days("2024-03-01", -1), "2024-02-29");
+
+        let dir = std::env::temp_dir().join(format!("v2rayn-traffic-history-{}", now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("traffic.json");
+        let stats = TrafficStats::load(path.clone());
+        stats.add(Some("n1"), false, 1000, 2000);
+        stats.add(None, true, 300, 400);
+        let history = stats.history_views();
+        assert_eq!(history.len(), 7);
+        let today = history.last().unwrap();
+        assert_eq!(today.date, date_string(now_ms()));
+        assert_eq!(today.proxy_up, 1000);
+        assert_eq!(today.proxy_down, 2000);
+        assert_eq!(today.direct_up, 300);
+        assert_eq!(today.direct_down, 400);
+        assert_eq!(history[0].proxy_down, 0);
+        assert_eq!(add_days(&history[0].date, 6), today.date);
+        stats.flush();
+        let reloaded = TrafficStats::load(path.clone());
+        let history2 = reloaded.history_views();
+        assert_eq!(history2.last().unwrap().proxy_down, 2000);
+        assert_eq!(history2.last().unwrap().direct_down, 400);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
