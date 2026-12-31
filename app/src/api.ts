@@ -85,7 +85,21 @@ export interface RouteRuleView {
   line: number;
   kind: string;
   pattern: string;
+  port: string;
+  network: string;
   action: string;
+  enabled: boolean;
+  text: string;
+}
+
+export interface RuleSpec {
+  kind: string;
+  pattern: string;
+  port: string;
+  network: string;
+  action: string;
+  enabled: boolean;
+  comment: string;
 }
 
 export interface LogEntry {
@@ -109,10 +123,20 @@ export interface Settings {
   proxy_ips: string;
   doh_servers: string;
   use_doh: boolean;
+  dns_enabled: boolean;
+  dns_servers: string;
+  dns_rules: string;
+  dns_hosts: string;
+  dns_cache_enabled: boolean;
+  dns_cache_min_ttl: number;
+  dns_cache_max_ttl: number;
+  dns_cache_size: number;
+  dns_domain_strategy: string;
   preferred_ips: string;
   routing_enabled: boolean;
   routing_rules: string;
   routing_mode: string;
+  ruleset_auto_update_hours: number;
   tun_enabled: boolean;
   double_click_activate: boolean;
   main_layout: string;
@@ -144,6 +168,8 @@ export interface RulesetStatus {
   geosite_ads: boolean;
   loaded: boolean;
   warning: string | null;
+  last_update: number;
+  auto_update_hours: number;
 }
 
 export interface Snapshot {
@@ -227,7 +253,13 @@ export const api = {
   setNodePreferredIp: (id: string, key: string | null) =>
     invoke<Snapshot>("set_node_preferred_ip", { id, key }),
   testDoh: (domain?: string) => invoke<string[]>("test_doh", { domain: domain ?? null }),
+  testDns: (domain?: string) => invoke<string[]>("test_dns", { domain: domain ?? null }),
   previewRoutingRules: (text: string) => invoke<RouteRuleView[]>("preview_routing_rules", { text }),
+  routingRulesToSpecs: (text: string) => invoke<RuleSpec[]>("routing_rules_to_specs", { text }),
+  specsToRoutingRules: (specs: RuleSpec[]) => invoke<string>("specs_to_routing_rules", { specs }),
+  importRoutingRulesText: (text: string) => invoke<RuleSpec[]>("import_routing_rules_text", { text }),
+  exportRoutingRulesText: (specs: RuleSpec[], format: string) =>
+    invoke<string>("export_routing_rules_text", { specs, format }),
   updateRulesets: () => invoke<Snapshot>("update_rulesets"),
   exportNodeConfig: (id: string) => invoke<string>("export_node_config", { id }),
   exportNodeConfigToFile: (id: string) => invoke<string>("export_node_config_to_file", { id }),

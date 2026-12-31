@@ -909,6 +909,170 @@ export function InfoDialog({
   );
 }
 
+export function DnsSettingsFields({
+  settings,
+  onChange,
+}: {
+  settings: Settings;
+  onChange: (patch: Partial<Settings>) => void;
+}) {
+  const [testDomain, setTestDomain] = useState("cloudflare.com");
+  const [testResult, setTestResult] = useState("");
+  const [testError, setTestError] = useState("");
+  const [testing, setTesting] = useState(false);
+  const strategyOptions = [
+    { value: "asis", label: "AsIs（按域名匹配）" },
+    { value: "ipifnonmatch", label: "IPIfNonMatch（未命中解析 IP）" },
+    { value: "ipondemand", label: "IPOnDemand（按需解析 IP）" },
+  ];
+  const runTest = async () => {
+    setTesting(true);
+    setTestError("");
+    setTestResult("");
+    try {
+      const ips = await api.testDns(testDomain.trim() || undefined);
+      setTestResult(ips.join(", ") || "无结果");
+    } catch (e) {
+      setTestError(errorText(e));
+    } finally {
+      setTesting(false);
+    }
+  };
+  return (
+    <div className="dns-settings">
+      <FormRow
+        label="启用自定义 DNS"
+        hint="启用后节点域名解析、直连连接与路由域名解析策略使用下方 DNS 配置；关闭时仅旧版 DoH 选项生效"
+      >
+        <label className="checkbox">
+          <input
+            type="checkbox"
+            checked={settings.dns_enabled}
+            onChange={(e) => onChange({ dns_enabled: e.target.checked })}
+          />
+          <span>启用 DNS 分流配置</span>
+        </label>
+      </FormRow>
+      <FormRow
+        label="DNS 服务器列表"
+        hint="每行一个：[名称@]udp://ip:port（或直接写 IP）、doh:https://... / https://...、system（系统 DNS）；第一个服务器为默认服务器，可在分流规则中按名称引用"
+      >
+        <textarea
+          className="tbx mono"
+          rows={5}
+          value={settings.dns_servers}
+          onChange={(e) => onChange({ dns_servers: e.target.value })}
+          placeholder={"ali@udp://223.5.5.5:53\ncf@doh:https://1.1.1.1/dns-query\nsys@system"}
+          spellCheck={false}
+        />
+      </FormRow>
+      <FormRow
+        label="按域名分流"
+        hint="每行一条：<匹配>,<服务器名或地址>；匹配支持 domain:（域名后缀，含子域）、full:（完整域名）、keyword:（包含）；按顺序首个命中生效"
+      >
+        <textarea
+          className="tbx mono"
+          rows={4}
+          value={settings.dns_rules}
+          onChange={(e) => onChange({ dns_rules: e.target.value })}
+          placeholder={"domain:cn,ali\ndomain:google.com,cf\nfull:example.com,sys"}
+          spellCheck={false}
+        />
+      </FormRow>
+      <FormRow
+        label="hosts 映射"
+        hint="每行一条：example.com=1.2.3.4 或 1.2.3.4 example.com（支持多个 IP，逗号或空格分隔）；命中 hosts 时直接返回，不查询 DNS"
+      >
+        <textarea
+          className="tbx mono"
+          rows={3}
+          value={settings.dns_hosts}
+          onChange={(e) => onChange({ dns_hosts: e.target.value })}
+          placeholder={"example.com=1.2.3.4\n1.2.3.4 host.example.com"}
+          spellCheck={false}
+        />
+      </FormRow>
+      <FormRow
+        label="域名解析策略"
+        hint="AsIs：按目标域名匹配；IPIfNonMatch：域名未命中规则时用上述 DNS 解析为 IP 后再次匹配 IP/GeoIP 规则；IPOnDemand：按需解析（同 IPIfNonMatch 路径）"
+      >
+        <Combo
+          value={settings.dns_domain_strategy || "asis"}
+          options={strategyOptions}
+          onChange={(v) => onChange({ dns_domain_strategy: v })}
+          width={260}
+        />
+      </FormRow>
+      <FormRow label="DNS 缓存" hint="缓存命中时不再请求上游服务器；TTL 取应答记录最小 TTL 并限制在最小/最大 TTL 之间">
+        <label className="checkbox">
+          <input
+            type="checkbox"
+            checked={settings.dns_cache_enabled}
+            onChange={(e) => onChange({ dns_cache_enabled: e.target.checked })}
+          />
+          <span>启用缓存</span>
+        </label>
+        <span className="muted small" style={{ marginLeft: 12 }}>
+          最小 TTL(秒)
+        </span>
+        <input
+          className="tbx"
+          style={{ maxWidth: 90, marginLeft: 6 }}
+          value={String(settings.dns_cache_min_ttl)}
+          onChange={(e) => onChange({ dns_cache_min_ttl: Number(e.target.value) || 0 })}
+        />
+        <span className="muted small" style={{ marginLeft: 10 }}>
+          最大 TTL(秒)
+        </span>
+        <input
+          className="tbx"
+          style={{ maxWidth: 100, marginLeft: 6 }}
+          value={String(settings.dns_cache_max_ttl)}
+          onChange={(e) => onChange({ dns_cache_max_ttl: Number(e.target.value) || 0 })}
+        />
+        <span className="muted small" style={{ marginLeft: 10 }}>
+          条目数
+        </span>
+        <input
+          className="tbx"
+          style={{ maxWidth: 80, marginLeft: 6 }}
+          value={String(settings.dns_cache_size)}
+          onChange={(e) => onChange({ dns_cache_size: Number(e.target.value) || 0 })}
+        />
+      </FormRow>
+      <FormRow label="测试解析" hint="使用已保存的 DNS 配置解析域名，日志会记录命中的服务器">
+        <input
+          className="tbx"
+          style={{ maxWidth: 240 }}
+          value={testDomain}
+          onChange={(e) => setTestDomain(e.target.value)}
+          placeholder="cloudflare.com"
+        />
+        <button
+          type="button"
+          className="btn btn-default"
+          style={{ marginLeft: 8 }}
+          disabled={testing}
+          onClick={() => void runTest()}
+        >
+          {testing ? "解析中…" : "测试 DNS"}
+        </button>
+        {(testResult || testError) && (
+          <span
+            className={`small mono ${testError ? "err-text" : "muted"}`}
+            style={{ marginLeft: 10 }}
+          >
+            {testError || testResult}
+          </span>
+        )}
+      </FormRow>
+      <div className="muted small" style={{ marginBottom: 8 }}>
+        说明：当前版本实现 DNS 服务器列表、按域名分流、hosts、缓存与路由域名解析策略；Fake-IP 未实现（TUN 仍将 UDP 53 查询透传到上游/代理）。
+      </div>
+    </div>
+  );
+}
+
 export function DnsSettingDialog({
   snap,
   onClose,
@@ -920,20 +1084,22 @@ export function DnsSettingDialog({
   refresh: () => Promise<void>;
   toast: ToastFn;
 }) {
-  const [useDoh, setUseDoh] = useState(snap.settings.use_doh);
-  const [servers, setServers] = useState(snap.settings.doh_servers);
-  const [testResult, setTestResult] = useState<string[] | null>(null);
+  const [draft, setDraft] = useState<Settings>({ ...snap.settings });
   const [saving, setSaving] = useState(false);
 
   const save = async () => {
     setSaving(true);
     try {
-      await api.updateSettings({ ...snap.settings, use_doh: useDoh, doh_servers: servers.trim() });
+      await api.updateSettings(draft);
+      if (snap.connected) {
+        await api.connect(snap.selected_id ?? undefined);
+      }
       await refresh();
       toast("ok", "DNS 设置已保存");
       onClose();
     } catch (e) {
       toast("err", errorText(e));
+      await refresh();
     } finally {
       setSaving(false);
     }
@@ -942,7 +1108,7 @@ export function DnsSettingDialog({
   return (
     <Dialog
       title="DNS 设置"
-      width={700}
+      width={820}
       onClose={onClose}
       footer={
         <>
@@ -955,39 +1121,10 @@ export function DnsSettingDialog({
         </>
       }
     >
-      <FormRow label="启用 DoH 解析" hint="节点服务器地址由 DoH 解析，避免本地 DNS 污染">
-        <label className="checkbox">
-          <input type="checkbox" checked={useDoh} onChange={(e) => setUseDoh(e.target.checked)} />
-          <span>使用 DoH 解析节点域名</span>
-        </label>
-      </FormRow>
-      <FormRow label="DoH 服务器" hint="每行一个 URL，留空使用核心默认（https://223.5.5.5/dns-query 等）">
-        <textarea
-          className="tbx mono"
-          rows={6}
-          value={servers}
-          onChange={(e) => setServers(e.target.value)}
-          placeholder={"https://223.5.5.5/dns-query\nhttps://1.1.1.1/dns-query"}
-        />
-      </FormRow>
-      <div className="row" style={{ marginLeft: "calc(152 * var(--u))" }}>
-        <button
-          type="button"
-          className="btn btn-default"
-          onClick={async () => {
-            try {
-              const ips = await api.testDoh();
-              setTestResult(ips);
-              toast("ok", `DoH 测试完成：${ips.join(", ") || "无结果"}`);
-            } catch (e) {
-              toast("err", errorText(e));
-            }
-          }}
-        >
-          测试 DoH
-        </button>
-        {testResult && <span className="muted small mono">{testResult.join(", ")}</span>}
-      </div>
+      <DnsSettingsFields
+        settings={draft}
+        onChange={(patch) => setDraft((d) => ({ ...d, ...patch }))}
+      />
     </Dialog>
   );
 }
@@ -1014,6 +1151,12 @@ export function RulesetBadge({
       <button type="button" className="btn btn-default" disabled={updating} onClick={onUpdate}>
         {updating ? "更新中…" : "更新规则集"}
       </button>
+      {r.last_update > 0 && (
+        <span className="muted small">
+          上次更新 {new Date(r.last_update).toLocaleString()}
+          {r.auto_update_hours > 0 ? `（自动间隔 ${r.auto_update_hours} 小时）` : "（自动更新已关闭）"}
+        </span>
+      )}
       {r.warning && <span className="badge warn" title={r.warning}>规则集警告</span>}
     </div>
   );
