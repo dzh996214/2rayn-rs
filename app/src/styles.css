@@ -1321,3 +1321,32 @@ body {
   }
 }
 
+
+.proxy-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px 2px 8px;
+  border-radius: 9px;
+  background: rgba(0, 0, 0, 0.28);
+  border: 1px solid rgba(52, 211, 153, 0.22);
+}
+
+.proxy-kind {
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.5px;
+  color: var(--ok);
+}
+
+.ghost-btn.tiny {
+  padding: 2px 7px;
+  font-size: 10.5px;
+  border-radius: 6px;
+}
+
+.banner-left {
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+

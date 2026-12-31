@@ -25,6 +25,7 @@ export interface LogEntry {
 
 export interface Settings {
   listen_port: number;
+  http_port: number;
   socks_username: string;
   socks_password: string;
   test_url: string;
@@ -47,6 +48,7 @@ export interface Snapshot {
   settings: Settings;
   connected: boolean;
   listen_addr: string | null;
+  http_listen_addr: string | null;
   connected_node: string | null;
   connected_id: string | null;
   logs: LogEntry[];

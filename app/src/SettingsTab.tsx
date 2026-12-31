@@ -77,6 +77,15 @@ export default function SettingsTab({
       setNotice({ kind: "err", text: "SOCKS5 端口需为 1-65535 之间的整数" });
       return;
     }
+    const httpPort = Number(form.http_port);
+    if (!Number.isInteger(httpPort) || httpPort < 0 || httpPort > 65535) {
+      setNotice({ kind: "err", text: "HTTP 代理端口需为 0-65535 之间的整数（0 表示关闭）" });
+      return;
+    }
+    if (httpPort !== 0 && httpPort === port) {
+      setNotice({ kind: "err", text: "HTTP 代理端口不能与 SOCKS5 端口相同" });
+      return;
+    }
     const timeout = Number(form.test_timeout_secs);
     if (!Number.isInteger(timeout) || timeout < 1 || timeout > 60) {
       setNotice({ kind: "err", text: "测速超时需为 1-60 秒之间的整数" });
@@ -87,6 +96,7 @@ export default function SettingsTab({
       const next = await api.updateSettings({
         ...form,
         listen_port: port,
+        http_port: httpPort,
         test_timeout_secs: timeout,
       });
       setSnap(next);
@@ -119,11 +129,11 @@ export default function SettingsTab({
       <div className="settings-grid">
         <div className="card settings-card">
           <div className="card-head">
-            <h2>本地 SOCKS5 入站</h2>
+            <h2>本地代理入站</h2>
             <span className="muted">本机应用通过它走代理</span>
           </div>
           <div className="form-row">
-            <label htmlFor="set-port">监听端口</label>
+            <label htmlFor="set-port">SOCKS5 端口</label>
             <input
               id="set-port"
               className="text-input short"
@@ -134,8 +144,21 @@ export default function SettingsTab({
               onChange={(e) => update("listen_port", Number(e.target.value))}
             />
           </div>
+          <div className="form-row">
+            <label htmlFor="set-http-port">HTTP 代理端口</label>
+            <input
+              id="set-http-port"
+              className="text-input short"
+              type="number"
+              min={0}
+              max={65535}
+              value={form.http_port}
+              onChange={(e) => update("http_port", Number(e.target.value))}
+            />
+          </div>
           <p className="hint">
-            监听地址固定为 <code className="mono">127.0.0.1</code>，默认端口 1080；修改后在下次连接时生效。
+            均只监听 <code className="mono">127.0.0.1</code>：SOCKS5 默认 1080（RFC 1928），HTTP 代理默认 1081（支持
+            CONNECT 与普通 HTTP 转发，填 0 关闭）；修改后在下次连接时生效。
           </p>
           <div className="form-row">
             <label htmlFor="set-user">认证用户名</label>
@@ -211,7 +234,8 @@ export default function SettingsTab({
               <div className="form-title">连接时自动设置系统代理</div>
               <div className="form-desc">
                 写入 <code className="mono">HKCU\...\Internet Settings</code> 的{" "}
-                <code className="mono">ProxyServer = socks=127.0.0.1:端口</code>，断开连接或退出程序时自动关闭。
+                <code className="mono">ProxyServer = http=127.0.0.1:HTTP端口;https=...;socks=127.0.0.1:SOCKS端口</code>
+                （HTTP 入站关闭时仅写 socks=），断开连接或退出程序时自动关闭。
               </div>
             </div>
             <Toggle

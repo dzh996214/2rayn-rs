@@ -12,7 +12,7 @@ export default function App() {
   const [notice, setNotice] = useState<Notice | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [autostart, setAutostart] = useState<boolean | null>(null);
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<string | null>(null);
   const pollRef = useRef(false);
 
   const refresh = useCallback(async () => {
@@ -81,11 +81,14 @@ export default function App() {
     }
   };
 
-  const doCopyAddr = async () => {
-    if (!snap?.listen_addr) return;
-    const ok = await copyText(snap.listen_addr.replace(/^socks5:\/\//, ""));
-    setCopied(ok);
-    window.setTimeout(() => setCopied(false), 1500);
+  const doCopyAddr = async (kind: "socks" | "http") => {
+    const raw = kind === "socks" ? snap?.listen_addr : snap?.http_listen_addr;
+    if (!raw) return;
+    const ok = await copyText(raw.replace(/^(socks5|http):\/\//, ""));
+    if (ok) {
+      setCopied(kind);
+      window.setTimeout(() => setCopied(null), 1500);
+    }
   };
 
   const doClearLogs = async () => {
@@ -168,16 +171,28 @@ export default function App() {
       {connected && (
         <div className="banner">
           <div className="banner-left">
-            <span className="banner-label">本地 SOCKS5 代理</span>
-            <code className="mono">{listenAddr}</code>
-            {authOn && <span className="badge ws">需用户名密码认证</span>}
+            <span className="banner-label">本地代理</span>
+            <span className="proxy-chip">
+              <span className="proxy-kind">SOCKS5</span>
+              <code className="mono">{listenAddr}</code>
+              <button className="ghost-btn tiny" onClick={() => void doCopyAddr("socks")}>
+                {copied === "socks" ? "已复制" : "复制"}
+              </button>
+            </span>
+            {snap?.http_listen_addr && (
+              <span className="proxy-chip">
+                <span className="proxy-kind">HTTP</span>
+                <code className="mono">{snap.http_listen_addr}</code>
+                <button className="ghost-btn tiny" onClick={() => void doCopyAddr("http")}>
+                  {copied === "http" ? "已复制" : "复制"}
+                </button>
+              </span>
+            )}
+            {authOn && <span className="badge ws">SOCKS5 需用户名密码认证</span>}
             {snap?.system_proxy_active && <span className="badge tls">系统代理已启用</span>}
           </div>
           <div className="banner-right">
-            <button className="ghost-btn" onClick={doCopyAddr}>
-              {copied ? "已复制" : "复制地址"}
-            </button>
-            <span className="banner-hint">在系统 / 浏览器 / 应用中把 SOCKS5 代理指向此地址即可</span>
+            <span className="banner-hint">在系统 / 浏览器 / 应用中配置 SOCKS5 或 HTTP 代理指向上述地址</span>
           </div>
         </div>
       )}

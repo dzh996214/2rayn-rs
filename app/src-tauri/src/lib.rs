@@ -20,6 +20,9 @@ use v2rayn_core::{
     parse_share_link, ProxyOutbound, Socks5Auth, Socks5Server, TargetAddr,
 };
 
+pub mod http_inbound;
+use http_inbound::HttpProxyServer;
+
 const MAX_LOGS: usize = 400;
 const DEFAULT_LISTEN_PORT: u16 = 1080;
 const MAX_LATENCY_CONCURRENCY: usize = 6;
@@ -86,10 +89,16 @@ fn default_test_timeout() -> u64 {
     5
 }
 
+fn default_http_port() -> u16 {
+    1081
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default = "default_listen_port")]
     pub listen_port: u16,
+    #[serde(default = "default_http_port")]
+    pub http_port: u16,
     #[serde(default)]
     pub socks_username: String,
     #[serde(default)]
@@ -108,6 +117,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             listen_port: DEFAULT_LISTEN_PORT,
+            http_port: default_http_port(),
             socks_username: String::new(),
             socks_password: String::new(),
             test_url: default_test_url(),
@@ -151,6 +161,7 @@ pub struct Snapshot {
     pub settings: Settings,
     pub connected: bool,
     pub listen_addr: Option<String>,
+    pub http_listen_addr: Option<String>,
     pub connected_node: Option<String>,
     pub connected_id: Option<String>,
     pub logs: Vec<LogEntry>,
@@ -255,7 +266,10 @@ impl Write for LogLineWriter {
 struct ActiveConn {
     shutdown: Option<oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<()>,
+    http_shutdown: Option<oneshot::Sender<()>>,
+    http_task: Option<tokio::task::JoinHandle<()>>,
     addr: String,
+    http_addr: Option<String>,
     node_id: String,
     node_name: String,
 }
@@ -352,9 +366,13 @@ mod sysproxy {
         }
     }
 
-    pub fn enable(host_port: &str) -> Result<(), String> {
+    pub fn enable(socks_host_port: &str, http_host_port: Option<&str>) -> Result<(), String> {
+        let server = match http_host_port {
+            Some(http) => format!("http={http};https={http};socks={socks_host_port}"),
+            None => format!("socks={socks_host_port}"),
+        };
         reg_add("ProxyEnable", "REG_DWORD", "1")?;
-        reg_add("ProxyServer", "REG_SZ", &format!("socks={host_port}"))?;
+        reg_add("ProxyServer", "REG_SZ", &server)?;
         reg_add("ProxyOverride", "REG_SZ", "<local>")?;
         notify_wininet();
         Ok(())
@@ -397,7 +415,7 @@ mod sysproxy {
 
 #[cfg(not(target_os = "windows"))]
 mod sysproxy {
-    pub fn enable(_host_port: &str) -> Result<(), String> {
+    pub fn enable(_socks_host_port: &str, _http_host_port: Option<&str>) -> Result<(), String> {
         Err("当前平台暂不支持自动设置系统代理（仅 Windows）".to_string())
     }
 
@@ -789,16 +807,17 @@ async fn build_snapshot(state: &AppState) -> Snapshot {
         let guard = state.store.lock().unwrap_or_else(|e| e.into_inner());
         (guard.nodes.clone(), guard.selected_id.clone(), guard.settings.clone())
     };
-    let (connected, listen_addr, connected_node, connected_id) = {
+    let (connected, listen_addr, http_listen_addr, connected_node, connected_id) = {
         let conn_guard = state.conn.lock().await;
         match conn_guard.as_ref() {
             Some(active) if !active.task.is_finished() => (
                 true,
                 Some(active.addr.clone()),
+                active.http_addr.clone(),
                 Some(active.node_name.clone()),
                 Some(active.node_id.clone()),
             ),
-            _ => (false, None, None, None),
+            _ => (false, None, None, None, None),
         }
     };
     let latency = state
@@ -820,6 +839,7 @@ async fn build_snapshot(state: &AppState) -> Snapshot {
         settings,
         connected,
         listen_addr,
+        http_listen_addr,
         connected_node,
         connected_id,
         logs: state.logs.snapshot(),
@@ -838,11 +858,22 @@ async fn stop_conn(state: &AppState) {
         if let Some(tx) = active.shutdown.take() {
             let _ = tx.send(());
         }
+        if let Some(tx) = active.http_shutdown.take() {
+            let _ = tx.send(());
+        }
         if tokio::time::timeout(Duration::from_secs(2), &mut active.task)
             .await
             .is_err()
         {
             active.task.abort();
+        }
+        if let Some(mut http_task) = active.http_task.take() {
+            if tokio::time::timeout(Duration::from_secs(2), &mut http_task)
+                .await
+                .is_err()
+            {
+                http_task.abort();
+            }
         }
     }
     drop(guard);
@@ -855,7 +886,7 @@ async fn do_connect(
     port: Option<u16>,
 ) -> Result<Snapshot, String> {
     stop_conn(state).await;
-    let (node, listen_port, socks_auth, use_system_proxy) = {
+    let (node, listen_port, http_port, socks_auth, use_system_proxy) = {
         let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         let target_id = id.or_else(|| store.selected_id.clone());
         let node = target_id
@@ -863,6 +894,7 @@ async fn do_connect(
             .and_then(|target| store.nodes.iter().find(|n| &n.id == target).cloned())
             .ok_or_else(|| "请先导入并选择一个节点".to_string())?;
         let listen_port = port.unwrap_or(store.settings.listen_port);
+        let http_port = store.settings.http_port;
         let username = store.settings.socks_username.trim().to_string();
         let password = store.settings.socks_password.clone();
         if username.is_empty() != password.is_empty() {
@@ -873,7 +905,7 @@ async fn do_connect(
         } else {
             Some(Socks5Auth { username, password })
         };
-        (node, listen_port, socks_auth, store.settings.system_proxy)
+        (node, listen_port, http_port, socks_auth, store.settings.system_proxy)
     };
     if !node.supported {
         let message = node
@@ -893,8 +925,10 @@ async fn do_connect(
         tracing::error!("{message}");
         message
     })?);
+    let socks_outbound: Arc<dyn v2rayn_core::Outbound> = outbound.clone();
+    let http_outbound: Arc<dyn v2rayn_core::Outbound> = outbound.clone();
     let auth_enabled = socks_auth.is_some();
-    let server = Socks5Server::bind(("127.0.0.1", listen_port), socks_auth, outbound)
+    let server = Socks5Server::bind(("127.0.0.1", listen_port), socks_auth, socks_outbound)
         .await
         .map_err(|e| {
             let message = format!("启动 SOCKS5 入站失败（127.0.0.1:{listen_port}）: {e}");
@@ -914,6 +948,29 @@ async fn do_connect(
             Err(e) => tracing::error!("SOCKS5 入站异常退出: {e}"),
         }
     });
+    let (http_shutdown, http_task, http_addr) = if http_port != 0 {
+        match HttpProxyServer::bind(("127.0.0.1", http_port), http_outbound).await {
+            Ok(http_server) => {
+                let http_local = http_server.local_addr().map_err(|e| e.to_string())?;
+                let (htx, hrx) = oneshot::channel::<()>();
+                let htask = tokio::spawn(async move {
+                    http_server
+                        .run_with_shutdown(async move {
+                            let _ = hrx.await;
+                        })
+                        .await;
+                    tracing::info!("HTTP 代理入站已停止");
+                });
+                (Some(htx), Some(htask), Some(format!("http://{http_local}")))
+            }
+            Err(e) => {
+                tracing::warn!("启动 HTTP 代理入站失败（127.0.0.1:{http_port}）: {e}");
+                (None, None, None)
+            }
+        }
+    } else {
+        (None, None, None)
+    };
     let addr_text = format!("socks5://{addr}");
     tracing::info!(
         "已连接节点「{}」({} {}:{}, TLS={}, 认证={}), 本地 SOCKS5 入站监听 {}",
@@ -925,11 +982,17 @@ async fn do_connect(
         if auth_enabled { "开" } else { "关" },
         addr_text
     );
+    if let Some(http_text) = &http_addr {
+        tracing::info!("本地 HTTP 代理入站监听 {http_text}");
+    }
     if use_system_proxy {
-        match sysproxy::enable(&addr.to_string()) {
+        let http_host_port = http_addr
+            .as_deref()
+            .map(|s| s.strip_prefix("http://").unwrap_or(s));
+        match sysproxy::enable(&addr.to_string(), http_host_port) {
             Ok(()) => {
                 state.system_proxy_active.store(true, Ordering::SeqCst);
-                tracing::info!("已设置 Windows 系统代理 socks={addr}");
+                tracing::info!("已设置 Windows 系统代理（socks={addr}{}）", http_host_port.map(|h| format!(", http/https={h}")).unwrap_or_default());
             }
             Err(e) => tracing::warn!("设置系统代理失败: {e}"),
         }
@@ -937,7 +1000,10 @@ async fn do_connect(
     *state.conn.lock().await = Some(ActiveConn {
         shutdown: Some(tx),
         task,
+        http_shutdown,
+        http_task,
         addr: addr_text,
+        http_addr,
         node_id: node.id.clone(),
         node_name: node.name.clone(),
     });
@@ -1076,6 +1142,9 @@ async fn update_settings(
     }
     if !(1..=60).contains(&settings.test_timeout_secs) {
         return Err("测速超时需在 1-60 秒之间".to_string());
+    }
+    if settings.http_port != 0 && settings.http_port == settings.listen_port {
+        return Err("HTTP 代理端口不能与 SOCKS5 入站端口相同".to_string());
     }
     settings.test_url = settings.test_url.trim().to_string();
     if !settings.test_url.starts_with("http://") {
@@ -1472,6 +1541,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(store.settings.listen_port, 1080);
+        assert_eq!(store.settings.http_port, 1081);
         assert_eq!(store.settings.test_url, "http://www.gstatic.com/generate_204");
         assert_eq!(store.settings.test_timeout_secs, 5);
         assert!(!store.settings.system_proxy);
