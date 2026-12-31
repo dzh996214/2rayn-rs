@@ -18,7 +18,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Semaphore, Mutex as AsyncMutex};
 use url::Url;
-use v2rayn_core::dns::DohResolver;
+use v2rayn_core::dns::{
+    parse_dns_hosts, parse_dns_rules, parse_dns_servers, DnsConfig, DnsResolver, DnsServer,
+    DnsServerKind, DohResolver,
+};
 use v2rayn_core::geodata::{GeoIpDatabase, GeoSiteDatabase};
 use v2rayn_core::ruleset::RulesetCache;
 use v2rayn_core::outbound::proxy_ip::ChainProxy;
@@ -48,8 +51,9 @@ use connections::{ConnectionRegistry, ConnectionView};
 use geo::DbMeta;
 use traffic::{CountingOutbound, DayTrafficView, NodeTrafficView, TrafficStats, TrafficView};
 use routing::{
-    geo_codes, parse_rules, rule_views, uses_geo_rules, GeoRules, RouteAction, RouteRuleView,
-    RoutingOutbound,
+    export_routing_rules, geo_codes, import_routing_rules, parse_rules, rule_views,
+    rules_to_specs, specs_to_rules, uses_geo_rules, DomainStrategy, GeoRules, RouteAction,
+    RouteRuleView, RoutingOutbound, RuleSpec,
 };
 
 #[cfg(target_os = "windows")]
@@ -216,6 +220,24 @@ pub struct Settings {
     pub doh_servers: String,
     #[serde(default)]
     pub use_doh: bool,
+    #[serde(default = "default_true")]
+    pub dns_enabled: bool,
+    #[serde(default)]
+    pub dns_servers: String,
+    #[serde(default)]
+    pub dns_rules: String,
+    #[serde(default)]
+    pub dns_hosts: String,
+    #[serde(default = "default_true")]
+    pub dns_cache_enabled: bool,
+    #[serde(default = "default_dns_cache_min_ttl")]
+    pub dns_cache_min_ttl: u64,
+    #[serde(default = "default_dns_cache_max_ttl")]
+    pub dns_cache_max_ttl: u64,
+    #[serde(default = "default_dns_cache_size")]
+    pub dns_cache_size: usize,
+    #[serde(default = "default_dns_domain_strategy")]
+    pub dns_domain_strategy: String,
     #[serde(default)]
     pub preferred_ips: String,
     #[serde(default = "default_routing_enabled")]
@@ -224,6 +246,8 @@ pub struct Settings {
     pub routing_rules: String,
     #[serde(default = "default_routing_mode")]
     pub routing_mode: String,
+    #[serde(default = "default_ruleset_auto_update_hours")]
+    pub ruleset_auto_update_hours: u64,
     #[serde(default)]
     pub tun_enabled: bool,
     #[serde(default)]
@@ -264,6 +288,26 @@ fn default_routing_enabled() -> bool {
     true
 }
 
+fn default_dns_cache_min_ttl() -> u64 {
+    60
+}
+
+fn default_dns_cache_max_ttl() -> u64 {
+    86_400
+}
+
+fn default_dns_cache_size() -> usize {
+    512
+}
+
+fn default_dns_domain_strategy() -> String {
+    "asis".to_string()
+}
+
+fn default_ruleset_auto_update_hours() -> u64 {
+    24
+}
+
 fn default_routing_rules() -> String {
     DEFAULT_ROUTING_RULES.to_string()
 }
@@ -292,10 +336,20 @@ impl Default for Settings {
             proxy_ips: String::new(),
             doh_servers: String::new(),
             use_doh: false,
+            dns_enabled: true,
+            dns_servers: String::new(),
+            dns_rules: String::new(),
+            dns_hosts: String::new(),
+            dns_cache_enabled: true,
+            dns_cache_min_ttl: default_dns_cache_min_ttl(),
+            dns_cache_max_ttl: default_dns_cache_max_ttl(),
+            dns_cache_size: default_dns_cache_size(),
+            dns_domain_strategy: default_dns_domain_strategy(),
             preferred_ips: String::new(),
             routing_enabled: default_routing_enabled(),
             routing_rules: default_routing_rules(),
             routing_mode: default_routing_mode(),
+            ruleset_auto_update_hours: default_ruleset_auto_update_hours(),
             tun_enabled: false,
             sys_proxy_mode: "set".to_string(),
             double_click_activate: true,
@@ -324,6 +378,8 @@ pub struct Store {
     pub subscriptions: Vec<Subscription>,
     #[serde(default)]
     pub schema_version: u32,
+    #[serde(default)]
+    pub ruleset_last_update: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -418,6 +474,8 @@ pub struct RulesetStatus {
     pub geosite_ads: bool,
     pub loaded: bool,
     pub warning: Option<String>,
+    pub last_update: u64,
+    pub auto_update_hours: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -580,6 +638,7 @@ pub struct AppState {
     speed: Arc<Mutex<HashMap<String, SpeedResult>>>,
     connections: Arc<ConnectionRegistry>,
     store_rev: AtomicU64,
+    dns: Mutex<Option<(String, Arc<DnsResolver>)>>,
 }
 
 impl AppState {
@@ -607,6 +666,7 @@ impl AppState {
             speed: Arc::new(Mutex::new(HashMap::new())),
             connections: Arc::new(ConnectionRegistry::new()),
             store_rev: AtomicU64::new(0),
+            dns: Mutex::new(None),
         }
     }
 
@@ -618,6 +678,38 @@ impl AppState {
         }
         let addr = active.addr.strip_prefix("mixed://").unwrap_or(&active.addr);
         Some(format!("http://{addr}"))
+    }
+
+    fn dns_resolver_for(&self, settings: &Settings) -> Option<Arc<DnsResolver>> {
+        let key = dns_config_key(settings);
+        {
+            let guard = self.dns.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_key, resolver)) = guard.as_ref() {
+                if *cached_key == key {
+                    return Some(resolver.clone());
+                }
+            }
+        }
+        match build_dns_resolver(settings) {
+            Ok(Some(resolver)) => {
+                *self.dns.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((key, resolver.clone()));
+                Some(resolver)
+            }
+            Ok(None) => {
+                *self.dns.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                None
+            }
+            Err(e) => {
+                tracing::warn!("DNS 配置无效，已忽略自定义 DNS: {e}");
+                *self.dns.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                None
+            }
+        }
+    }
+
+    fn invalidate_dns(&self) {
+        *self.dns.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     fn custom_ruleset_urls(&self, geoip: bool) -> Vec<String> {
@@ -770,6 +862,13 @@ impl AppState {
         let geosite_path = self.rulesets.geosite_cache_path();
         let geoip_size = fs::metadata(&geoip_path).map(|m| m.len()).unwrap_or(0);
         let geosite_size = fs::metadata(&geosite_path).map(|m| m.len()).unwrap_or(0);
+        let (last_update, auto_update_hours) = {
+            let guard = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                guard.ruleset_last_update,
+                guard.settings.ruleset_auto_update_hours,
+            )
+        };
         let mut status = RulesetStatus {
             geoip_cached: geoip_size > 0,
             geosite_cached: geosite_size > 0,
@@ -780,6 +879,8 @@ impl AppState {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
+            last_update,
+            auto_update_hours,
             ..RulesetStatus::default()
         };
         if let Ok(guard) = self.geo.try_lock() {
@@ -1711,6 +1812,104 @@ fn parse_doh_servers(input: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+fn legacy_doh_servers(settings: &Settings) -> Vec<DnsServer> {
+    let doh = parse_doh_servers(&settings.doh_servers).unwrap_or_default();
+    let urls: Vec<String> = if doh.is_empty() {
+        v2rayn_core::dns::DEFAULT_DOH_SERVERS
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+    } else {
+        doh
+    };
+    urls.into_iter()
+        .map(|url| DnsServer {
+            name: url.clone(),
+            kind: DnsServerKind::Doh,
+            address: url,
+        })
+        .collect()
+}
+
+fn apply_dns_cache_settings(config: &mut DnsConfig, settings: &Settings) {
+    config.cache_enabled = settings.dns_cache_enabled;
+    config.cache_min_ttl = settings.dns_cache_min_ttl.max(1);
+    config.cache_max_ttl = settings
+        .dns_cache_max_ttl
+        .max(config.cache_min_ttl);
+    config.cache_size = settings.dns_cache_size;
+}
+
+/// Builds the split DNS configuration from settings. Returns `None` when no DNS server, rule,
+/// hosts entry, or legacy DoH option is configured.
+fn build_dns_config(settings: &Settings) -> Result<Option<DnsConfig>, String> {
+    if !settings.dns_enabled {
+        if settings.use_doh {
+            let mut config = DnsConfig {
+                servers: legacy_doh_servers(settings),
+                ..DnsConfig::default()
+            };
+            apply_dns_cache_settings(&mut config, settings);
+            return Ok(Some(config));
+        }
+        return Ok(None);
+    }
+    let servers_text = settings.dns_servers.trim();
+    let rules_text = settings.dns_rules.trim();
+    let hosts_text = settings.dns_hosts.trim();
+    let mut servers = parse_dns_servers(servers_text)
+        .map_err(|e| format!("DNS 服务器列表无效: {e}"))?;
+    let mut legacy_fallback = false;
+    if servers.is_empty() {
+        if settings.use_doh {
+            servers = legacy_doh_servers(settings);
+            legacy_fallback = true;
+        } else if !rules_text.is_empty() || !hosts_text.is_empty() {
+            servers = vec![DnsServer::system()];
+        } else {
+            return Ok(None);
+        }
+    }
+    let rules = match parse_dns_rules(rules_text, &servers) {
+        Ok(rules) => rules,
+        Err(e) if legacy_fallback => {
+            tracing::warn!("旧版 DoH 模式下 DNS 分流规则无效，已忽略: {e}");
+            Vec::new()
+        }
+        Err(e) => return Err(format!("DNS 分流规则无效: {e}")),
+    };
+    let hosts = parse_dns_hosts(hosts_text).map_err(|e| format!("hosts 映射无效: {e}"))?;
+    let mut config = DnsConfig {
+        servers,
+        rules,
+        hosts,
+        ..DnsConfig::default()
+    };
+    apply_dns_cache_settings(&mut config, settings);
+    Ok(Some(config))
+}
+
+fn build_dns_resolver(settings: &Settings) -> Result<Option<Arc<DnsResolver>>, String> {
+    Ok(build_dns_config(settings)?.map(|config| Arc::new(DnsResolver::new(config))))
+}
+
+fn dns_config_key(settings: &Settings) -> String {
+    format!(
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        settings.dns_enabled,
+        settings.use_doh,
+        settings.doh_servers.trim(),
+        settings.dns_servers.trim(),
+        settings.dns_rules.trim(),
+        settings.dns_hosts.trim(),
+        settings.dns_cache_enabled,
+        settings.dns_cache_min_ttl,
+        settings.dns_cache_max_ttl,
+        settings.dns_cache_size,
+        settings.dns_domain_strategy.trim()
+    )
+}
+
 fn entry_key(entry: &PreferredIpEntry) -> String {
     format!("{}:{}", entry.address, entry.port)
 }
@@ -2014,11 +2213,17 @@ async fn auto_pick_node(
         "自动选择：{} 个候选节点尚无延迟数据，先做 Tcping 探测",
         candidates.len()
     );
+    let settings = {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        store.settings.clone()
+    };
+    let resolver = state.dns_resolver_for(&settings);
     let mut handles = Vec::new();
     for node in candidates {
         let node = node.clone();
+        let resolver = resolver.clone();
         handles.push(tokio::spawn(async move {
-            let result = tcping_node(&node, timeout).await;
+            let result = tcping_node_with_resolver(&node, timeout, resolver.as_ref()).await;
             (node, result)
         }));
     }
@@ -2181,12 +2386,13 @@ async fn prepare_node_outbound(
     node: &Node,
     settings: &Settings,
 ) -> Result<PreparedOutbound, String> {
-    prepare_node_outbound_with_geo(node, settings, None).await
+    prepare_node_outbound_with_geo(node, settings, None, None).await
 }
 
 async fn prepare_node_outbound_raw(
     node: &Node,
     settings: &Settings,
+    resolver: Option<&Arc<DnsResolver>>,
 ) -> Result<PreparedOutbound, String> {
     if !node.supported {
         return Err(node
@@ -2229,29 +2435,34 @@ async fn prepare_node_outbound_raw(
             chain_relay.addr.port()
         );
         relay = Some(chain_relay);
-    } else if settings.use_doh && !is_ip_host(&config.server) {
-        let host = config.server.clone();
-        let doh = parse_doh_servers(&settings.doh_servers).unwrap_or_default();
-        let resolver = DohResolver::new(doh);
-        let resolved = tokio::time::timeout(Duration::from_secs(8), resolver.resolve(&host)).await;
-        match resolved {
-            Ok(Ok(addrs)) if !addrs.is_empty() => {
-                let first = addrs[0];
-                let authority = config.host_header();
-                let sni = config.sni.clone().unwrap_or_else(|| host.clone());
-                config.server = first.to_string();
-                exclude_hosts = vec![first.to_string()];
-                if config.ws_host.is_none() {
-                    config.ws_host = Some(authority);
+    } else if let Some(resolver) = resolver {
+        if !is_ip_host(&config.server) {
+            let host = config.server.clone();
+            let resolved =
+                tokio::time::timeout(Duration::from_secs(8), resolver.resolve(&host)).await;
+            match resolved {
+                Ok(Ok(addrs)) if !addrs.is_empty() => {
+                    let first = addrs[0];
+                    let authority = config.host_header();
+                    let sni = config.sni.clone().unwrap_or_else(|| host.clone());
+                    config.server = first.to_string();
+                    exclude_hosts = vec![first.to_string()];
+                    if config.ws_host.is_none() {
+                        config.ws_host = Some(authority);
+                    }
+                    if config.tls && config.sni.is_none() {
+                        config.sni = Some(sni);
+                    }
+                    tracing::info!(
+                        "DNS 解析 {host} → {first}（共 {} 个地址，服务器：{}）",
+                        addrs.len(),
+                        resolver.server_for(&host).name
+                    );
                 }
-                if config.tls && config.sni.is_none() {
-                    config.sni = Some(sni);
-                }
-                tracing::info!("DoH 解析 {host} → {first}（共 {} 个地址）", addrs.len());
+                Ok(Ok(_)) => tracing::warn!("DNS 未解析到 {host} 的地址，改用系统 DNS"),
+                Ok(Err(e)) => tracing::warn!("DNS 解析 {host} 失败: {e}，改用系统 DNS"),
+                Err(_) => tracing::warn!("DNS 解析 {host} 超时，改用系统 DNS"),
             }
-            Ok(Ok(_)) => tracing::warn!("DoH 未解析到 {host} 的地址，改用系统 DNS"),
-            Ok(Err(e)) => tracing::warn!("DoH 解析 {host} 失败: {e}，改用系统 DNS"),
-            Err(_) => tracing::warn!("DoH 解析 {host} 超时，改用系统 DNS"),
         }
     }
     let mut outbound = ProxyOutbound::new(config).map_err(|e| format!("构建出站失败: {e}"))?;
@@ -2306,7 +2517,10 @@ fn wrap_routing(
     settings: &Settings,
     geo: Option<Arc<GeoRules>>,
     groups: HashMap<String, Arc<dyn Outbound>>,
+    named_nodes: HashMap<String, Arc<dyn Outbound>>,
+    named_chains: HashMap<String, Arc<dyn Outbound>>,
     traffic: Option<Arc<TrafficStats>>,
+    resolver: Option<Arc<DnsResolver>>,
 ) -> Result<Arc<dyn Outbound>, String> {
     let routing_mode = routing_mode_of(settings);
     if !settings.routing_enabled || routing_mode == ROUTING_MODE_GLOBAL {
@@ -2333,9 +2547,26 @@ fn wrap_routing(
             String::new()
         }
     );
-    let mut routing = RoutingOutbound::new_with_default(rules, primary, default_action).with_groups(groups);
+    let mut routing = RoutingOutbound::new_with_default(rules, primary, default_action)
+        .with_groups(groups)
+        .with_named_outbounds(named_nodes)
+        .with_chain_outbounds(named_chains);
     if let Some(geo) = geo {
         routing = routing.with_geo(geo);
+    }
+    if let Some(resolver) = resolver {
+        let strategy = DomainStrategy::parse(&settings.dns_domain_strategy);
+        if strategy != DomainStrategy::AsIs {
+            tracing::info!(
+                "路由域名解析策略：{}",
+                if strategy == DomainStrategy::IpOnDemand {
+                    "IPOnDemand"
+                } else {
+                    "IPIfNonMatch"
+                }
+            );
+        }
+        routing = routing.with_domain_strategy(strategy).with_resolver(resolver);
     }
     if let Some(traffic) = traffic {
         routing = routing.with_direct_counter(traffic);
@@ -2347,9 +2578,19 @@ async fn prepare_node_outbound_with_geo(
     node: &Node,
     settings: &Settings,
     geo: Option<Arc<GeoRules>>,
+    resolver: Option<Arc<DnsResolver>>,
 ) -> Result<PreparedOutbound, String> {
-    let prepared = prepare_node_outbound_raw(node, settings).await?;
-    let outbound = wrap_routing(prepared.outbound, settings, geo, HashMap::new(), None)?;
+    let prepared = prepare_node_outbound_raw(node, settings, resolver.as_ref()).await?;
+    let outbound = wrap_routing(
+        prepared.outbound,
+        settings,
+        geo,
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        None,
+        resolver,
+    )?;
     Ok(PreparedOutbound {
         outbound,
         relay: prepared.relay,
@@ -2461,11 +2702,23 @@ async fn read_latency_response(
     Ok((ttfb(ttfb_ms), LatencyResponse { reusable: false }))
 }
 
+#[allow(dead_code)]
 async fn measure_node(
     node: &Node,
     settings: &Settings,
     timeout: Duration,
     geo: Option<Arc<GeoRules>>,
+) -> Result<u64, String> {
+    let resolver = build_dns_resolver(settings).ok().flatten();
+    measure_node_with_resolver(node, settings, timeout, geo, resolver).await
+}
+
+async fn measure_node_with_resolver(
+    node: &Node,
+    settings: &Settings,
+    timeout: Duration,
+    geo: Option<Arc<GeoRules>>,
+    resolver: Option<Arc<DnsResolver>>,
 ) -> Result<u64, String> {
     let test_url = settings.test_url.as_str();
     let url = Url::parse(test_url).map_err(|e| format!("测速地址无效: {e}"))?;
@@ -2485,7 +2738,7 @@ async fn measure_node(
         path.push('?');
         path.push_str(query);
     }
-    let prepared = prepare_node_outbound_with_geo(node, settings, geo).await?;
+    let prepared = prepare_node_outbound_with_geo(node, settings, geo, resolver).await?;
     let outbound = &prepared.outbound;
     let target = TargetAddr::from_host_port(&host, port);
     let request = Bytes::from(format!(
@@ -2546,7 +2799,7 @@ async fn measure_udp_node(
     let (host, port) = probe::parse_udp_target(&settings.udp_test_target)?;
     let id: u16 = (now_ms() & 0xffff) as u16;
     let query = probe::build_dns_query(id, "www.gstatic.com");
-    let prepared = prepare_node_outbound_with_geo(node, settings, geo).await?;
+    let prepared = prepare_node_outbound_with_geo(node, settings, geo, None).await?;
     let target = TargetAddr::from_host_port(&host, port);
     let started = Instant::now();
     match tokio::time::timeout(timeout, prepared.outbound.dns_query(&target, &query)).await {
@@ -2660,7 +2913,7 @@ async fn measure_speed_node(
     concurrency: usize,
     timeout: Duration,
 ) -> Result<(f64, u64, u64), String> {
-    let prepared = prepare_node_outbound_with_geo(node, settings, geo).await?;
+    let prepared = prepare_node_outbound_with_geo(node, settings, geo, None).await?;
     let outbound = prepared.outbound.clone();
     let deadline = Instant::now() + Duration::from_secs(SPEED_TEST_MAX_DURATION_SECS);
     let started = Instant::now();
@@ -2939,6 +3192,7 @@ async fn do_connect(
         return Err(message);
     }
     let geo = geo_for_settings(&state, &settings).await;
+    let resolver = state.dns_resolver_for(&settings);
     let mut exclude_hosts: Vec<String> = Vec::new();
     let mut relay: Option<ChainRelay> = None;
     let (primary, display_name, display_id): (Arc<dyn Outbound>, String, String) = if policy_mode == "balance" {
@@ -2948,7 +3202,7 @@ async fn do_connect(
         }
         let mut members: Vec<(String, Arc<dyn Outbound>)> = Vec::new();
         for member in &candidates {
-            match prepare_node_outbound_raw(member, &settings).await {
+            match prepare_node_outbound_raw(member, &settings, resolver.as_ref()).await {
                 Ok(prepared) => {
                     exclude_hosts.extend(prepared.exclude_hosts.clone());
                     if let Some(mut member_relay) = prepared.relay {
@@ -2979,7 +3233,7 @@ async fn do_connect(
             node.id.clone(),
         )
     } else {
-        let prepared = prepare_node_outbound_raw(&node, &settings)
+        let prepared = prepare_node_outbound_raw(&node, &settings, resolver.as_ref())
             .await
             .map_err(|e| {
                 tracing::error!("{e}");
@@ -2996,14 +3250,31 @@ async fn do_connect(
         (counted, node.name.clone(), node.id.clone())
     };
     let mut groups: HashMap<String, Arc<dyn Outbound>> = HashMap::new();
+    let mut named_nodes: HashMap<String, Arc<dyn Outbound>> = HashMap::new();
+    let mut named_chains: HashMap<String, Arc<dyn Outbound>> = HashMap::new();
     if settings.routing_enabled && routing_mode_of(&settings) != ROUTING_MODE_GLOBAL {
         if let Ok(rules) = parse_rules(&settings.routing_rules) {
             let mut group_names: Vec<String> = Vec::new();
+            let mut node_names: Vec<String> = Vec::new();
+            let mut chain_names: Vec<String> = Vec::new();
             for rule in &rules {
-                if let RouteAction::Group(name) = &rule.action {
-                    if !group_names.contains(name) {
-                        group_names.push(name.clone());
+                match &rule.action {
+                    RouteAction::Group(name) => {
+                        if !group_names.contains(name) {
+                            group_names.push(name.clone());
+                        }
                     }
+                    RouteAction::Node(name) => {
+                        if !node_names.contains(name) {
+                            node_names.push(name.clone());
+                        }
+                    }
+                    RouteAction::Chain(name) => {
+                        if !chain_names.contains(name) {
+                            chain_names.push(name.clone());
+                        }
+                    }
+                    _ => {}
                 }
             }
             for name in group_names {
@@ -3013,7 +3284,7 @@ async fn do_connect(
                 };
                 let mut members: Vec<(String, Arc<dyn Outbound>)> = Vec::new();
                 for member in &group_nodes {
-                    match prepare_node_outbound_raw(member, &settings).await {
+                    match prepare_node_outbound_raw(member, &settings, resolver.as_ref()).await {
                         Ok(prepared) => {
                             exclude_hosts.extend(prepared.exclude_hosts.clone());
                             if let Some(mut member_relay) = prepared.relay {
@@ -3040,9 +3311,97 @@ async fn do_connect(
                 tracing::info!("已加载路由分组「{name}」（{} 个节点，轮询）", members.len());
                 groups.insert(name, Arc::new(PolicyOutbound::new(members)) as Arc<dyn Outbound>);
             }
+            let find_named_node = |name: &str| -> Option<Node> {
+                let trimmed = name.trim();
+                let lower = trimmed.to_ascii_lowercase();
+                all_nodes
+                    .iter()
+                    .find(|n| n.id == trimmed || n.name.trim().to_ascii_lowercase() == lower)
+                    .cloned()
+            };
+            for name in node_names {
+                let Some(target) = find_named_node(&name) else {
+                    tracing::warn!("指定出站「{name}」未找到对应节点，命中时将回退到活动节点");
+                    continue;
+                };
+                match prepare_node_outbound_raw(&target, &settings, resolver.as_ref()).await {
+                    Ok(prepared) => {
+                        exclude_hosts.extend(prepared.exclude_hosts.clone());
+                        if let Some(mut member_relay) = prepared.relay {
+                            if let Some(tx) = member_relay.shutdown.take() {
+                                let _ = tx.send(());
+                            }
+                            let _ = tokio::time::timeout(Duration::from_secs(1), &mut member_relay.task).await;
+                        }
+                        let counted: Arc<dyn Outbound> = Arc::new(CountingOutbound::new(
+                            prepared.outbound,
+                            state.traffic.clone(),
+                            Some(target.id.clone()),
+                            false,
+                        ));
+                        tracing::info!("已加载指定出站「{name}」→ 节点「{}」", target.name);
+                        named_nodes.insert(name, counted);
+                    }
+                    Err(e) => tracing::warn!("指定出站「{name}」构建失败（节点「{}」）: {e}", target.name),
+                }
+            }
+            for name in chain_names {
+                if let Some(target) = find_named_node(&name) {
+                    match prepare_node_outbound_raw(&target, &settings, resolver.as_ref()).await {
+                        Ok(prepared) => {
+                            exclude_hosts.extend(prepared.exclude_hosts.clone());
+                            if let Some(mut member_relay) = prepared.relay {
+                                if let Some(tx) = member_relay.shutdown.take() {
+                                    let _ = tx.send(());
+                                }
+                                let _ = tokio::time::timeout(Duration::from_secs(1), &mut member_relay.task).await;
+                            }
+                            let counted: Arc<dyn Outbound> = Arc::new(CountingOutbound::new(
+                                prepared.outbound,
+                                state.traffic.clone(),
+                                Some(target.id.clone()),
+                                false,
+                            ));
+                            tracing::info!("已加载链式出站「{name}」→ 节点「{}」（沿用前置链式代理配置）", target.name);
+                            named_chains.insert(name, counted);
+                        }
+                        Err(e) => tracing::warn!("链式出站「{name}」构建失败（节点「{}」）: {e}", target.name),
+                    }
+                    continue;
+                }
+                if !settings.chain_proxy.trim().is_empty() {
+                    match parse_chain_spec(&settings.chain_proxy)
+                        .and_then(|spec| build_chain_outbound(&spec))
+                    {
+                        Ok(outbound) => {
+                            let counted: Arc<dyn Outbound> = Arc::new(CountingOutbound::new(
+                                outbound,
+                                state.traffic.clone(),
+                                None,
+                                false,
+                            ));
+                            tracing::info!("已加载链式出站「{name}」→ 前置链式代理 {}", settings.chain_proxy.trim());
+                            named_chains.insert(name, counted);
+                        }
+                        Err(e) => tracing::warn!("链式出站「{name}」构建失败: {e}"),
+                    }
+                } else {
+                    tracing::warn!("链式出站「{name}」未找到对应节点，且未配置前置链式代理，命中时将回退到活动节点");
+                }
+            }
         }
     }
-    let outbound = wrap_routing(primary, &settings, geo, groups, Some(state.traffic.clone())).map_err(|e| {
+    let outbound = wrap_routing(
+        primary,
+        &settings,
+        geo,
+        groups,
+        named_nodes,
+        named_chains,
+        Some(state.traffic.clone()),
+        resolver.clone(),
+    )
+    .map_err(|e| {
         tracing::error!("{e}");
         e
     })?;
@@ -3994,12 +4353,31 @@ async fn sort_nodes_by_delay(state: State<'_, AppState>) -> Result<Snapshot, Str
     Ok(build_snapshot(&state).await)
 }
 
+#[allow(dead_code)]
 async fn tcping_node(node: &Node, timeout: Duration) -> Result<u64, String> {
-    let addrs: Vec<std::net::SocketAddr> =
-        tokio::net::lookup_host((node.server.as_str(), node.port))
+    tcping_node_with_resolver(node, timeout, None).await
+}
+
+async fn tcping_node_with_resolver(
+    node: &Node,
+    timeout: Duration,
+    resolver: Option<&Arc<DnsResolver>>,
+) -> Result<u64, String> {
+    let mut addrs: Vec<std::net::SocketAddr> = Vec::new();
+    if let Some(resolver) = resolver {
+        if let Ok(ips) = resolver.resolve(&node.server).await {
+            addrs = ips
+                .into_iter()
+                .map(|ip| std::net::SocketAddr::new(ip, node.port))
+                .collect();
+        }
+    }
+    if addrs.is_empty() {
+        addrs = tokio::net::lookup_host((node.server.as_str(), node.port))
             .await
             .map_err(|e| format!("解析地址失败: {e}"))?
             .collect();
+    }
     if addrs.is_empty() {
         return Err("无法解析服务器地址".to_string());
     }
@@ -4020,7 +4398,7 @@ async fn test_tcping(
     state: State<'_, AppState>,
     ids: Option<Vec<String>>,
 ) -> Result<usize, String> {
-    let (candidates, timeout) = {
+    let (candidates, timeout, resolver) = {
         let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         let selected: Vec<Node> = match &ids {
             Some(list) => store
@@ -4032,7 +4410,9 @@ async fn test_tcping(
             None => store.nodes.clone(),
         };
         let timeout = Duration::from_secs(store.settings.test_timeout_secs.clamp(1, 60));
-        (selected, timeout)
+        let settings = store.settings.clone();
+        drop(store);
+        (selected, timeout, state.dns_resolver_for(&settings))
     };
     let supported: Vec<Node> = candidates.into_iter().filter(|n| n.supported).collect();
     if supported.is_empty() {
@@ -4051,9 +4431,10 @@ async fn test_tcping(
         let latency = state.latency.clone();
         let testing = state.testing.clone();
         let semaphore = semaphore.clone();
+        let resolver = resolver.clone();
         tokio::spawn(async move {
             let _permit = semaphore.acquire_owned().await.ok();
-            let result = tcping_node(&node, timeout).await;
+            let result = tcping_node_with_resolver(&node, timeout, resolver.as_ref()).await;
             let entry = match result {
                 Ok(ms) => {
                     tracing::info!("节点「{}」Tcping {} ms", node.name, ms);
@@ -4390,6 +4771,46 @@ async fn auto_update_tick(state: &AppState) {
                     entry.last_update = now_ms();
                 }
             }
+        }
+    }
+    auto_update_rulesets_tick(state).await;
+}
+
+async fn auto_update_rulesets_tick(state: &AppState) {
+    let now = now_ms();
+    let (hours, last, custom_geoip, custom_geosite, geoip_cached, geosite_cached) = {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        let settings = &store.settings;
+        (
+            settings.ruleset_auto_update_hours,
+            store.ruleset_last_update,
+            !parse_url_list(&settings.geoip_urls).is_empty(),
+            !parse_url_list(&settings.geosite_urls).is_empty(),
+            state.rulesets.geoip_cache_exists(),
+            state.rulesets.geosite_cache_exists(),
+        )
+    };
+    if hours == 0 {
+        return;
+    }
+    let interval_ms = hours.saturating_mul(3_600_000);
+    if now.saturating_sub(last) < interval_ms {
+        return;
+    }
+    let update_geoip = custom_geoip || geoip_cached;
+    let update_geosite = custom_geosite || geosite_cached;
+    if !update_geoip && !update_geosite {
+        return;
+    }
+    tracing::info!(
+        "规则集到达自动更新间隔（{hours} 小时），开始后台更新（GeoIP={update_geoip}，GeoSite={update_geosite}）"
+    );
+    let warnings = update_rulesets_inner(state, update_geoip, update_geosite, true, false).await;
+    if warnings.is_empty() {
+        tracing::info!("规则集后台自动更新完成");
+    } else {
+        for w in &warnings {
+            tracing::warn!("规则集后台自动更新: {w}");
         }
     }
 }
@@ -4792,6 +5213,38 @@ async fn update_settings(
     parse_proxy_ip_list(&settings.proxy_ips)?;
     settings.doh_servers = settings.doh_servers.trim().to_string();
     parse_doh_servers(&settings.doh_servers)?;
+    settings.dns_servers = settings.dns_servers.trim().to_string();
+    settings.dns_rules = settings.dns_rules.trim().to_string();
+    settings.dns_hosts = settings.dns_hosts.trim().to_string();
+    let parsed_dns_servers = parse_dns_servers(&settings.dns_servers)
+        .map_err(|e| format!("DNS 服务器列表无效: {e}"))?;
+    parse_dns_rules(&settings.dns_rules, &parsed_dns_servers)
+        .map_err(|e| format!("DNS 分流规则无效: {e}"))?;
+    parse_dns_hosts(&settings.dns_hosts).map_err(|e| format!("hosts 映射无效: {e}"))?;
+    if settings.dns_cache_min_ttl == 0 || settings.dns_cache_min_ttl > 604_800 {
+        return Err("DNS 缓存最小 TTL 需在 1-604800 秒之间".to_string());
+    }
+    if settings.dns_cache_max_ttl < settings.dns_cache_min_ttl
+        || settings.dns_cache_max_ttl > 2_592_000
+    {
+        return Err("DNS 缓存最大 TTL 需不小于最小 TTL 且不超过 2592000 秒".to_string());
+    }
+    if settings.dns_cache_size > 100_000 {
+        return Err("DNS 缓存条目数不能超过 100000".to_string());
+    }
+    settings.dns_domain_strategy = match settings.dns_domain_strategy.trim().to_ascii_lowercase().as_str() {
+        "ipifnonmatch" => "ipifnonmatch".to_string(),
+        "ipondemand" => "ipondemand".to_string(),
+        "" | "asis" => "asis".to_string(),
+        other => {
+            return Err(format!(
+                "未知的域名解析策略: {other}（支持 asis / ipifnonmatch / ipondemand）"
+            ))
+        }
+    };
+    if settings.ruleset_auto_update_hours > 720 {
+        return Err("规则集自动更新间隔不能超过 720 小时".to_string());
+    }
     settings.preferred_ips = settings.preferred_ips.trim().to_string();
     settings.routing_rules = settings.routing_rules.trim().to_string();
     parse_rules(&settings.routing_rules)?;
@@ -4859,6 +5312,7 @@ async fn update_settings(
         None
     });
     state.traffic.flush();
+    state.invalidate_dns();
     tracing::info!("设置已保存");
     Ok(build_snapshot(&state).await)
 }
@@ -4870,6 +5324,7 @@ async fn start_node_tests(
     geo: Option<Arc<GeoRules>>,
     timeout: Duration,
     mode: &'static str,
+    resolver: Option<Arc<DnsResolver>>,
 ) -> usize {
     let semaphore = Arc::new(Semaphore::new(MAX_LATENCY_CONCURRENCY));
     let mut started = 0usize;
@@ -4885,13 +5340,14 @@ async fn start_node_tests(
         let testing = state.testing.clone();
         let settings = settings.clone();
         let geo = geo.clone();
+        let resolver = resolver.clone();
         let semaphore = semaphore.clone();
         tokio::spawn(async move {
             let _permit = semaphore.acquire_owned().await.ok();
             let result = if mode == "udp" {
                 measure_udp_node(&node, &settings, timeout, geo).await
             } else {
-                measure_node(&node, &settings, timeout, geo).await
+                measure_node_with_resolver(&node, &settings, timeout, geo, resolver).await
             };
             let label = if mode == "udp" { "UDP 延迟" } else { "延迟" };
             let entry = match result {
@@ -5052,7 +5508,8 @@ async fn test_nodes(
     }
     let timeout = Duration::from_secs(settings.test_timeout_secs.clamp(1, 60));
     let geo = geo_for_settings(&state, &settings).await;
-    Ok(start_node_tests(&state, supported, settings, geo, timeout, "latency").await)
+    let resolver = state.dns_resolver_for(&settings);
+    Ok(start_node_tests(&state, supported, settings, geo, timeout, "latency", resolver).await)
 }
 
 #[tauri::command]
@@ -5070,7 +5527,7 @@ async fn test_udp(
     probe::parse_udp_target(&settings.udp_test_target)?;
     let timeout = Duration::from_secs(settings.test_timeout_secs.clamp(1, 60));
     let geo = geo_for_settings(&state, &settings).await;
-    Ok(start_node_tests(&state, supported, settings, geo, timeout, "udp").await)
+    Ok(start_node_tests(&state, supported, settings, geo, timeout, "udp", None).await)
 }
 
 #[tauri::command]
@@ -5122,7 +5579,8 @@ async fn test_policy_group(
         let concurrency = settings.speed_test_concurrency.clamp(1, 16) as usize;
         start_speed_tests(&state, supported, settings, geo, target, concurrency, timeout).await
     } else {
-        Ok(start_node_tests(&state, supported, settings, geo, timeout, "latency").await)
+        let resolver = state.dns_resolver_for(&settings);
+        Ok(start_node_tests(&state, supported, settings, geo, timeout, "latency", resolver).await)
     }
 }
 
@@ -5176,134 +5634,147 @@ fn set_autostart(app: tauri::AppHandle, enabled: bool) -> Result<bool, String> {
     }
 }
 
-#[tauri::command]
-async fn update_rulesets(state: State<'_, AppState>) -> Result<Snapshot, String> {
-    tracing::info!("正在更新 GeoIP / GeoSite 规则集…");
-    let needed = {
+async fn update_rulesets_inner(
+    state: &AppState,
+    update_geoip: bool,
+    update_geosite: bool,
+    include_custom: bool,
+    force_load: bool,
+) -> Vec<String> {
+    let (needed, custom_geoip, custom_geosite) = {
         let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-        parse_rules(&store.settings.routing_rules)
+        let needed = parse_rules(&store.settings.routing_rules)
             .map(|rules| geo_codes(&rules))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        (
+            needed,
+            parse_url_list(&store.settings.geoip_urls),
+            parse_url_list(&store.settings.geosite_urls),
+        )
     };
     let mut warnings: Vec<String> = Vec::new();
-    let mut geoip: Option<(GeoIpDatabase, DbMeta)> = None;
-    let mut geosite: Option<(GeoSiteDatabase, DbMeta)> = None;
+    let mut updated_any = false;
 
-    match download_ruleset(
-        &state.rulesets.geoip_urls,
-        state.rulesets.timeout,
-        state.rulesets.max_bytes,
-    )
-    .await
-    {
-        Ok(bytes) => match geo::load_geoip_selective(&bytes, &needed.0) {
-            Ok((db, meta)) => {
+    if update_geoip {
+        let mut urls: Vec<String> = Vec::new();
+        if include_custom {
+            urls.extend(custom_geoip.iter().cloned());
+        }
+        urls.extend(state.rulesets.geoip_urls.iter().cloned());
+        match download_ruleset(&urls, state.rulesets.timeout, state.rulesets.max_bytes).await {
+            Ok(bytes) => match geo::load_geoip_selective(&bytes, &needed.0) {
+                Ok((db, meta)) => {
+                    let path = state.rulesets.geoip_cache_path();
+                    if let Err(e) = write_ruleset_cache(&path, &bytes) {
+                        warnings.push(format!("写入 GeoIP 规则集缓存失败: {e}"));
+                    }
+                    tracing::info!(
+                        "GeoIP 规则集已更新（共 {} 个代码，按规则载入 {} 个，来源：在线下载）",
+                        meta.total_codes,
+                        db.len()
+                    );
+                    updated_any = true;
+                }
+                Err(e) => warnings.push(format!("GeoIP 规则集更新失败: {e}")),
+            },
+            Err(download_error) => {
                 let path = state.rulesets.geoip_cache_path();
-                if let Err(e) = write_ruleset_cache(&path, &bytes) {
-                    warnings.push(format!("写入 GeoIP 规则集缓存失败: {e}"));
+                let cached = fs::read(&path)
+                    .map_err(|e| format!("read cache {}: {e}", path.display()))
+                    .and_then(|bytes| geo::load_geoip_selective(&bytes, &needed.0));
+                match cached {
+                    Ok((db, meta)) => {
+                        warnings.push(format!(
+                            "geoip 下载失败，保留并使用本地缓存 {}: {download_error}",
+                            path.display()
+                        ));
+                        tracing::info!(
+                            "GeoIP 规则集回退本地缓存（共 {} 个代码，按规则载入 {} 个）",
+                            meta.total_codes,
+                            db.len()
+                        );
+                    }
+                    Err(cache_error) => warnings.push(format!(
+                        "GeoIP 规则集更新失败: {download_error}; 缓存回退失败: {cache_error}"
+                    )),
                 }
-                tracing::info!(
-                    "GeoIP 规则集已更新（共 {} 个代码，按规则载入 {} 个，来源：在线下载）",
-                    meta.total_codes,
-                    db.len()
-                );
-                geoip = Some((db, meta));
-            }
-            Err(e) => warnings.push(format!("GeoIP 规则集更新失败: {e}")),
-        },
-        Err(download_error) => {
-            let path = state.rulesets.geoip_cache_path();
-            let cached = fs::read(&path)
-                .map_err(|e| format!("read cache {}: {e}", path.display()))
-                .and_then(|bytes| geo::load_geoip_selective(&bytes, &needed.0));
-            match cached {
-                Ok((db, meta)) => {
-                    warnings.push(format!(
-                        "geoip 下载失败，使用本地缓存 {}: {download_error}",
-                        path.display()
-                    ));
-                    tracing::info!(
-                        "GeoIP 规则集已更新（共 {} 个代码，按规则载入 {} 个，来源：本地缓存回退）",
-                        meta.total_codes,
-                        db.len()
-                    );
-                    geoip = Some((db, meta));
-                }
-                Err(cache_error) => warnings.push(format!(
-                    "GeoIP 规则集更新失败: {download_error}; 缓存回退失败: {cache_error}"
-                )),
             }
         }
     }
 
-    match download_ruleset(
-        &state.rulesets.geosite_urls,
-        state.rulesets.timeout,
-        state.rulesets.max_bytes,
-    )
-    .await
-    {
-        Ok(bytes) => match geo::load_geosite_selective(&bytes, &needed.1) {
-            Ok((db, meta)) => {
+    if update_geosite {
+        let mut urls: Vec<String> = Vec::new();
+        if include_custom {
+            urls.extend(custom_geosite.iter().cloned());
+        }
+        urls.extend(state.rulesets.geosite_urls.iter().cloned());
+        match download_ruleset(&urls, state.rulesets.timeout, state.rulesets.max_bytes).await {
+            Ok(bytes) => match geo::load_geosite_selective(&bytes, &needed.1) {
+                Ok((db, meta)) => {
+                    let path = state.rulesets.geosite_cache_path();
+                    if let Err(e) = write_ruleset_cache(&path, &bytes) {
+                        warnings.push(format!("写入 GeoSite 规则集缓存失败: {e}"));
+                    }
+                    tracing::info!(
+                        "GeoSite 规则集已更新（共 {} 个代码，按规则载入 {} 个，来源：在线下载）",
+                        meta.total_codes,
+                        db.len()
+                    );
+                    updated_any = true;
+                }
+                Err(e) => warnings.push(format!("GeoSite 规则集更新失败: {e}")),
+            },
+            Err(download_error) => {
                 let path = state.rulesets.geosite_cache_path();
-                if let Err(e) = write_ruleset_cache(&path, &bytes) {
-                    warnings.push(format!("写入 GeoSite 规则集缓存失败: {e}"));
+                let cached = fs::read(&path)
+                    .map_err(|e| format!("read cache {}: {e}", path.display()))
+                    .and_then(|bytes| geo::load_geosite_selective(&bytes, &needed.1));
+                match cached {
+                    Ok((db, meta)) => {
+                        warnings.push(format!(
+                            "geosite 下载失败，保留并使用本地缓存 {}: {download_error}",
+                            path.display()
+                        ));
+                        tracing::info!(
+                            "GeoSite 规则集回退本地缓存（共 {} 个代码，按规则载入 {} 个）",
+                            meta.total_codes,
+                            db.len()
+                        );
+                    }
+                    Err(cache_error) => warnings.push(format!(
+                        "GeoSite 规则集更新失败: {download_error}; 缓存回退失败: {cache_error}"
+                    )),
                 }
-                tracing::info!(
-                    "GeoSite 规则集已更新（共 {} 个代码，按规则载入 {} 个，来源：在线下载）",
-                    meta.total_codes,
-                    db.len()
-                );
-                geosite = Some((db, meta));
-            }
-            Err(e) => warnings.push(format!("GeoSite 规则集更新失败: {e}")),
-        },
-        Err(download_error) => {
-            let path = state.rulesets.geosite_cache_path();
-            let cached = fs::read(&path)
-                .map_err(|e| format!("read cache {}: {e}", path.display()))
-                .and_then(|bytes| geo::load_geosite_selective(&bytes, &needed.1));
-            match cached {
-                Ok((db, meta)) => {
-                    warnings.push(format!(
-                        "geosite 下载失败，使用本地缓存 {}: {download_error}",
-                        path.display()
-                    ));
-                    tracing::info!(
-                        "GeoSite 规则集已更新（共 {} 个代码，按规则载入 {} 个，来源：本地缓存回退）",
-                        meta.total_codes,
-                        db.len()
-                    );
-                    geosite = Some((db, meta));
-                }
-                Err(cache_error) => warnings.push(format!(
-                    "GeoSite 规则集更新失败: {download_error}; 缓存回退失败: {cache_error}"
-                )),
             }
         }
     }
 
-    if geoip.is_some() || geosite.is_some() {
-        let (geoip_db, geoip_meta) = match geoip {
-            Some((db, meta)) => (Some(db), meta),
-            None => (None, DbMeta::default()),
-        };
-        let (geosite_db, geosite_meta) = match geosite {
-            Some((db, meta)) => (Some(db), meta),
-            None => (None, DbMeta::default()),
-        };
-        let rules = Arc::new(GeoRules::with_meta(
-            geoip_db,
-            geosite_db,
-            geoip_meta,
-            geosite_meta,
-        ));
-        *state.geo.lock().await = Some((rules, needed));
+    let was_loaded = state.geo.lock().await.is_some();
+    if updated_any && (force_load || was_loaded) {
+        *state.geo.lock().await = None;
+        let _ = state.geo_rules(&needed).await;
+    } else if updated_any && !was_loaded {
+        *state.geo.lock().await = None;
     }
     *state.ruleset_warning.lock().unwrap_or_else(|e| e.into_inner()) =
         if warnings.is_empty() { None } else { Some(warnings.join("；")) };
     for w in &warnings {
         tracing::warn!("{w}");
+    }
+    {
+        let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        store.ruleset_last_update = now_ms();
+    }
+    state.save();
+    warnings
+}
+
+#[tauri::command]
+async fn update_rulesets(state: State<'_, AppState>) -> Result<Snapshot, String> {
+    tracing::info!("正在更新 GeoIP / GeoSite 规则集…");
+    let warnings = update_rulesets_inner(&state, true, true, true, true).await;
+    if warnings.is_empty() {
+        tracing::info!("GeoIP / GeoSite 规则集更新完成");
     }
     Ok(build_snapshot(&state).await)
 }
@@ -5311,6 +5782,26 @@ async fn update_rulesets(state: State<'_, AppState>) -> Result<Snapshot, String>
 #[tauri::command]
 fn preview_routing_rules(text: String) -> Result<Vec<RouteRuleView>, String> {
     Ok(rule_views(&parse_rules(&text)?))
+}
+
+#[tauri::command]
+fn routing_rules_to_specs(text: String) -> Result<Vec<RuleSpec>, String> {
+    rules_to_specs(&text)
+}
+
+#[tauri::command]
+fn specs_to_routing_rules(specs: Vec<RuleSpec>) -> Result<String, String> {
+    specs_to_rules(&specs)
+}
+
+#[tauri::command]
+fn import_routing_rules_text(text: String) -> Result<Vec<RuleSpec>, String> {
+    import_routing_rules(&text)
+}
+
+#[tauri::command]
+fn export_routing_rules_text(specs: Vec<RuleSpec>, format: String) -> Result<String, String> {
+    export_routing_rules(&specs, &format)
 }
 
 #[tauri::command]
@@ -5365,6 +5856,35 @@ async fn test_doh(state: State<'_, AppState>, domain: Option<String>) -> Result<
     tracing::info!(
         "DoH 解析 {domain} → {}（{} ms）",
         ips.join(", "),
+        started.elapsed().as_millis()
+    );
+    Ok(ips)
+}
+
+#[tauri::command]
+async fn test_dns(state: State<'_, AppState>, domain: Option<String>) -> Result<Vec<String>, String> {
+    let settings = {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        store.settings.clone()
+    };
+    let domain = domain
+        .map(|d| d.trim().to_string())
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| "cloudflare.com".to_string());
+    let resolver = state
+        .dns_resolver_for(&settings)
+        .ok_or_else(|| "未配置自定义 DNS（请在 DNS 设置中填写服务器列表或启用 DoH）".to_string())?;
+    let server = resolver.server_for(&domain);
+    let started = Instant::now();
+    let addrs = tokio::time::timeout(Duration::from_secs(10), resolver.resolve(&domain))
+        .await
+        .map_err(|_| format!("DNS 解析 {domain} 超时"))?
+        .map_err(|e| format!("DNS 解析 {domain} 失败: {e}"))?;
+    let ips: Vec<String> = addrs.iter().map(|a| a.to_string()).collect();
+    tracing::info!(
+        "DNS 解析 {domain} → {}（服务器：{}，{} ms）",
+        ips.join(", "),
+        server.name,
         started.elapsed().as_millis()
     );
     Ok(ips)
@@ -5596,6 +6116,11 @@ pub fn run() {
             test_doh,
             update_rulesets,
             preview_routing_rules,
+            routing_rules_to_specs,
+            specs_to_routing_rules,
+            import_routing_rules_text,
+            export_routing_rules_text,
+            test_dns,
             add_subscription,
             edit_subscription,
             update_all_subscriptions,
@@ -6833,5 +7358,250 @@ proxies:
         assert!(request.starts_with("GET /sub HTTP/1.1"), "request={request}");
         assert!(request.to_lowercase().contains("user-agent: customua/1.0"), "request={request}");
         assert!(request.to_lowercase().contains("x-hwid: dev-9"), "request={request}");
+    }
+
+    #[tokio::test]
+    async fn dns_split_config_builds_and_resolves_hosts() {
+        let mut settings = Settings::default();
+        settings.dns_servers = "ali@udp://223.5.5.5:53\nsys@system".to_string();
+        settings.dns_rules = "domain:cn,ali\nfull:exact.test,sys".to_string();
+        settings.dns_hosts = "mapped.test=10.1.2.3".to_string();
+        settings.dns_cache_enabled = false;
+        let resolver = build_dns_resolver(&settings).unwrap().expect("resolver");
+        assert_eq!(resolver.server_for("www.baidu.com").name, "ali");
+        assert_eq!(resolver.server_for("www.cn").name, "ali");
+        assert_eq!(resolver.server_for("exact.test").name, "sys");
+        assert_eq!(resolver.server_for("other.test").name, "ali");
+        let addrs = resolver.resolve("mapped.test").await.unwrap();
+        assert_eq!(addrs, vec!["10.1.2.3".parse::<IpAddr>().unwrap()]);
+
+        settings.dns_enabled = false;
+        assert!(build_dns_resolver(&settings).unwrap().is_none());
+
+        settings.dns_enabled = true;
+        settings.use_doh = true;
+        settings.doh_servers = "https://1.1.1.1/dns-query".to_string();
+        settings.dns_servers = String::new();
+        let resolver = build_dns_resolver(&settings).unwrap().unwrap();
+        assert_eq!(resolver.config().servers[0].kind, DnsServerKind::Doh);
+        assert_eq!(resolver.config().servers[0].address, "https://1.1.1.1/dns-query");
+
+        settings.dns_servers = "tcp://1.1.1.1:53".to_string();
+        settings.use_doh = false;
+        assert!(build_dns_resolver(&settings).is_err());
+    }
+
+    #[tokio::test]
+    async fn auto_update_rulesets_keeps_cache_on_failure_and_respects_interval() {
+        let dir = std::env::temp_dir().join(format!("v2rayn-ruleset-test-{}", now_ms()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("rulesets")).unwrap();
+        fs::write(dir.join("rulesets").join("geoip.dat"), b"1.0.1.0/24\n").unwrap();
+        let logs = Arc::new(LogBuffer::default());
+        let mut state = AppState::new(dir.clone(), logs, PathBuf::new());
+        state.rulesets.geoip_urls = vec!["http://127.0.0.1:1/geoip.dat".to_string()];
+        state.rulesets.geosite_urls = vec!["http://127.0.0.1:1/geosite.dat".to_string()];
+        state.rulesets.timeout = Duration::from_millis(500);
+        {
+            let mut store = state.store.lock().unwrap();
+            store.settings.geoip_urls = "http://127.0.0.1:1/custom-geoip.dat".to_string();
+            store.settings.ruleset_auto_update_hours = 24;
+            store.settings.routing_rules = "geoip:cn,direct".to_string();
+            store.ruleset_last_update = 0;
+        }
+        auto_update_rulesets_tick(&state).await;
+        assert_eq!(
+            fs::read(dir.join("rulesets").join("geoip.dat")).unwrap(),
+            b"1.0.1.0/24\n"
+        );
+        let last = state.store.lock().unwrap().ruleset_last_update;
+        assert!(last > 0);
+        let status = state.ruleset_status();
+        assert!(status.geoip_cached);
+        assert_eq!(status.auto_update_hours, 24);
+        assert_eq!(status.last_update, last);
+        let warning = state
+            .ruleset_warning
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_default();
+        assert!(
+            warning.contains("geoip") || warning.contains("GeoIP"),
+            "warning: {warning}"
+        );
+        auto_update_rulesets_tick(&state).await;
+        assert_eq!(state.store.lock().unwrap().ruleset_last_update, last);
+        {
+            let mut store = state.store.lock().unwrap();
+            store.settings.ruleset_auto_update_hours = 0;
+            store.ruleset_last_update = 0;
+        }
+        auto_update_rulesets_tick(&state).await;
+        assert_eq!(state.store.lock().unwrap().ruleset_last_update, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dns_hosts_and_port_rule_drive_routing_and_speedtest() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                if stream
+                                    .write_all(
+                                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok",
+                                    )
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let dead_port = {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let link = format!(
+            "vless://{VLESS_UUID}@127.0.0.1:{dead_port}?encryption=none&security=none&type=ws&path=%2Fvideo%2Ftest#Dead-Node"
+        );
+        let node = node_from_link(&link, None);
+        assert!(node.supported, "node error: {:?}", node.error);
+
+        let mut settings = Settings::default();
+        settings.routing_enabled = true;
+        settings.routing_rules = format!("ip:127.0.0.1,direct,port={port}");
+        settings.dns_domain_strategy = "ipifnonmatch".to_string();
+        settings.dns_hosts = "speed.test=127.0.0.1".to_string();
+        settings.test_url = format!("http://speed.test:{port}/");
+        let resolver = build_dns_resolver(&settings).unwrap();
+        assert!(resolver.is_some());
+        let ms = measure_node_with_resolver(
+            &node,
+            &settings,
+            Duration::from_secs(5),
+            None,
+            resolver,
+        )
+        .await
+        .expect("speedtest should route direct via DNS hosts + port/IP rule");
+        assert!(ms < 5000);
+
+        // Port rule mismatch -> falls back to proxy (dead node) -> fails.
+        settings.routing_rules = format!("ip:127.0.0.1,direct,port={}", port.wrapping_add(1));
+        let resolver = build_dns_resolver(&settings).unwrap();
+        let result = measure_node_with_resolver(
+            &node,
+            &settings,
+            Duration::from_secs(2),
+            None,
+            resolver,
+        )
+        .await;
+        assert!(result.is_err(), "port mismatch should not match direct rule");
+    }
+
+    #[tokio::test]
+    async fn http_proxy_port_rule_routes_direct_and_falls_back_to_proxy() {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = origin.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\norigin-ok",
+                        )
+                        .await;
+                });
+            }
+        });
+        let dead_port = {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let link = format!(
+            "vless://{VLESS_UUID}@127.0.0.1:{dead_port}?encryption=none&security=none&type=ws&path=%2Fvideo%2Ftest#Dead-Node"
+        );
+        let node = node_from_link(&link, None);
+        assert!(node.supported, "node error: {:?}", node.error);
+
+        let request = format!(
+            "GET http://127.0.0.1:{origin_port}/ HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nConnection: close\r\n\r\n"
+        );
+        let proxy_request = |mixed: std::net::SocketAddr, request: String| async move {
+            let mut client = TcpStream::connect(mixed).await.unwrap();
+            client.write_all(request.as_bytes()).await.unwrap();
+            let mut response = Vec::new();
+            let _ = tokio::time::timeout(
+                Duration::from_secs(3),
+                client.read_to_end(&mut response),
+            )
+            .await;
+            String::from_utf8_lossy(&response).to_string()
+        };
+
+        // Rule matches port -> direct to local origin, bypassing the dead node.
+        let mut settings = Settings::default();
+        settings.routing_enabled = true;
+        settings.routing_rules = format!("ip:127.0.0.1,direct,port={origin_port}");
+        let prepared = prepare_node_outbound(&node, &settings).await.unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mixed_addr = listener.local_addr().unwrap();
+        let server = http_inbound::MixedServer::new(listener, prepared.outbound.clone(), Arc::new(ConnectionRegistry::new()), "Test-Node".to_string(), "node-1".to_string(), None);
+        let (tx, rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            server
+                .run_with_shutdown(async move {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+        let response = proxy_request(mixed_addr, request.clone()).await;
+        assert!(
+            response.contains("origin-ok"),
+            "direct via port rule should reach origin, got: {response}"
+        );
+
+        // Port rule mismatch -> falls back to proxy (dead node) -> no origin response.
+        settings.routing_rules = format!("ip:127.0.0.1,direct,port={}", origin_port.wrapping_add(1));
+        let prepared = prepare_node_outbound(&node, &settings).await.unwrap();
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mixed_addr2 = listener2.local_addr().unwrap();
+        let server2 = http_inbound::MixedServer::new(listener2, prepared.outbound.clone(), Arc::new(ConnectionRegistry::new()), "Test-Node".to_string(), "node-1".to_string(), None);
+        let (tx2, rx2) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            server2
+                .run_with_shutdown(async move {
+                    let _ = rx2.await;
+                })
+                .await;
+        });
+        let response2 = proxy_request(mixed_addr2, request).await;
+        assert!(
+            !response2.contains("origin-ok"),
+            "port mismatch must not bypass dead node, got: {response2}"
+        );
+        let _ = tx.send(());
+        let _ = tx2.send(());
     }
 }

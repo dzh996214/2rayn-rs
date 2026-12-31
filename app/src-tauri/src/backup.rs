@@ -592,6 +592,7 @@ mod tests {
             settings,
             subscriptions: vec![sub],
             schema_version: 2,
+            ruleset_last_update: 0,
         }
     }
 

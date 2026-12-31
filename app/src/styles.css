@@ -2276,3 +2276,71 @@ body.col-resizing {
 .grid th[style*="right"] {
   padding-right: calc(6 * var(--u));
 }
+
+/* ---------- routing rule table & dns settings (v0.16 routing thread) ---------- */
+.rule-table-wrap {
+  max-height: calc(320 * var(--u));
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  margin-bottom: calc(6 * var(--u));
+}
+.rule-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--fs-sm);
+}
+.rule-table th,
+.rule-table td {
+  padding: calc(4 * var(--u)) calc(5 * var(--u));
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  vertical-align: middle;
+}
+.rule-table th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--grid-header-bg);
+  color: var(--text-2);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.rule-table tr.disabled {
+  opacity: 0.55;
+}
+.rule-table input.tbx,
+.rule-table select.tbx {
+  height: var(--ctl-h);
+  padding: 0 calc(5 * var(--u));
+  font-size: var(--fs-sm);
+  min-width: 0;
+}
+.rule-table .rule-actions {
+  display: flex;
+  gap: calc(4 * var(--u));
+  white-space: nowrap;
+}
+.rule-table .btn-mini {
+  min-width: calc(28 * var(--u));
+  padding: 0 calc(5 * var(--u));
+  height: var(--ctl-h);
+}
+.rules-editor-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: calc(6 * var(--u));
+  margin-bottom: calc(8 * var(--u));
+}
+.rule-row.disabled {
+  opacity: 0.55;
+}
+.dns-settings .form-row {
+  align-items: flex-start;
+}
+.dns-settings textarea.tbx {
+  width: 100%;
+}
+.err-text {
+  color: var(--danger);
+}
