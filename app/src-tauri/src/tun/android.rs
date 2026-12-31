@@ -50,14 +50,17 @@ pub extern "system" fn Java_com_v2rayn_rs_VpnBridge_nativeStartTun(
     fd: c_int,
 ) -> u8 {
     let waiter = FD_WAITER.lock().unwrap_or_else(|e| e.into_inner()).take();
-    match waiter {
-        Some(tx) if tx.send(fd).is_ok() => 1,
-        _ => {
-            if fd >= 0 {
-                unsafe { close(fd) };
-            }
-            0
+    let accepted = match waiter {
+        Some(tx) => tx.send(fd).is_ok(),
+        None => false,
+    };
+    if accepted {
+        1
+    } else {
+        if fd >= 0 {
+            unsafe { close(fd) };
         }
+        0
     }
 }
 
