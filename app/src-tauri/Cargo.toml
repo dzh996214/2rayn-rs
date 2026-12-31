@@ -2,7 +2,7 @@
 
 [package]
 name = "v2rayn-app"
-version = "0.1.0"
+version = "0.2.0"
 description = "v2rayN Rust client"
 authors = ["v2rayN Rust contributors"]
 edition = "2021"
@@ -24,10 +24,15 @@ tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"
 v2rayn-core = { path = "../../crates/v2rayn-core" }
 ureq = { version = "2.12", default-features = false, features = ["tls", "gzip"] }
 base64 = "0.22"
+bytes = "1"
 url = "2"
 percent-encoding = "2"
 tracing = "0.1"
 tracing-subscriber = "0.3"
+
+[target.'cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))'.dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-autostart = "2"
 
 [profile.release]
 strip = true
