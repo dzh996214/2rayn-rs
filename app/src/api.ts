@@ -71,6 +71,23 @@ export interface UpdateInfo {
   url: string;
   published_at: string;
   notes: string;
+  download_name: string | null;
+  download_url: string | null;
+  download_size: number;
+}
+
+export interface UpdateProgress {
+  phase: string;
+  downloaded: number;
+  total: number;
+  message: string;
+  path: string | null;
+}
+
+export interface InstallOutcome {
+  message: string;
+  exit_app: boolean;
+  restart_required: boolean;
 }
 
 export interface PreferredIpView {
@@ -121,6 +138,12 @@ export interface Settings {
   geosite_urls: string;
   policy_mode: string;
   policy_group: string;
+  hotkey_show_window: string;
+  hotkey_toggle_node: string;
+  hotkey_toggle_routing: string;
+  hotkey_toggle_sysproxy: string;
+  silent_start: boolean;
+  notifications_enabled: boolean;
 }
 
 export interface LatencyResult {
@@ -162,6 +185,7 @@ export interface Snapshot {
   latency: Record<string, LatencyResult>;
   testing: string[];
   system_proxy_active: boolean;
+  sys_proxy_error: string | null;
   preferred_entries: PreferredIpView[];
   routing_rules_parsed: RouteRuleView[];
   routing_error: string | null;
@@ -235,6 +259,9 @@ export const api = {
   qrSvg: (text: string) => invoke<string>("qr_svg", { text }),
   scanQrImage: (path?: string | null) => invoke<string>("scan_qr_image", { path: path ?? null }),
   checkUpdate: () => invoke<UpdateInfo>("check_update"),
+  downloadUpdate: () => invoke<UpdateProgress>("download_update"),
+  installUpdate: (path: string) => invoke<InstallOutcome>("install_update", { path }),
+  restartAsAdmin: () => invoke<void>("restart_as_admin"),
   openDataDir: () => invoke<string>("open_data_dir"),
   openUrl: (url: string) => invoke<void>("open_url", { url }),
   exitApp: () => invoke<void>("exit_app"),

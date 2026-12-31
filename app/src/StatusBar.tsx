@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { api, errorText, humanBytes, nodeSummary, Snapshot } from "./api";
 import { Combo, ComboOption, Switch } from "./ui";
 import { ROUTING_PRESET_BLACKLIST, ROUTING_PRESET_BYPASS } from "./presets";
@@ -14,7 +14,20 @@ export function StatusBar({
 }) {
   const s = snap.settings;
   const isWindows = snap.platform === "windows";
+  const supportsSysProxy = ["windows", "linux"].includes(snap.platform);
   const canTun = ["windows", "android", "linux"].includes(snap.platform);
+
+  const lastProxyError = useRef("");
+  useEffect(() => {
+    if (snap.sys_proxy_error) {
+      if (lastProxyError.current !== snap.sys_proxy_error) {
+        lastProxyError.current = snap.sys_proxy_error;
+        toast("err", snap.sys_proxy_error);
+      }
+    } else {
+      lastProxyError.current = "";
+    }
+  }, [snap.sys_proxy_error]);
 
   const inboundLine = useMemo(() => {
     const ports = [s.listen_port, ...(s.http_port ? [s.http_port] : [])].join(",");
@@ -25,7 +38,7 @@ export function StatusBar({
     { value: "clear", label: "清除系统代理" },
     { value: "set", label: "自动配置系统代理" },
     { value: "nothing", label: "不改变系统代理" },
-    ...(isWindows ? [{ value: "pac", label: "Pac 模式" }] : []),
+    ...(supportsSysProxy ? [{ value: "pac", label: "Pac 模式" }] : []),
   ];
 
   const routingOptions: ComboOption[] = snap.routing_items.map((r) => ({
@@ -124,8 +137,8 @@ export function StatusBar({
           value={s.sys_proxy_mode}
           options={sysProxyOptions}
           onChange={(v) => void changeSysProxy(v)}
-          disabled={!isWindows}
-          title={isWindows ? "系统代理" : "系统代理（仅 Windows 自动配置）"}
+          disabled={!supportsSysProxy}
+          title={supportsSysProxy ? "系统代理" : "系统代理（仅 Windows / Linux 桌面环境自动配置）"}
         />
         <Combo
           width={160}

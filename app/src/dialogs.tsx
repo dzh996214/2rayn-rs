@@ -1,13 +1,17 @@
 import { ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
   api,
   copyText,
   errorText,
+  humanBytes,
+  InstallOutcome,
   NodeInfo,
   Settings,
   Snapshot,
   Subscription,
   UpdateInfo,
+  UpdateProgress,
 } from "./api";
 import { Combo, Dialog, Icon } from "./ui";
 
@@ -763,6 +767,9 @@ export function CheckUpdateDialog({ onClose, toast }: { onClose: () => void; toa
   const [info, setInfo] = useState<UpdateInfo | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState<UpdateProgress | null>(null);
+  const [outcome, setOutcome] = useState<InstallOutcome | null>(null);
 
   const check = async () => {
     setLoading(true);
@@ -780,6 +787,70 @@ export function CheckUpdateDialog({ onClose, toast }: { onClose: () => void; toa
     void check();
   }, []);
 
+  useEffect(() => {
+    let unlisten: UnlistenFn | undefined;
+    let disposed = false;
+    listen<UpdateProgress>("update-progress", (event) => {
+      setProgress(event.payload);
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  const openReleasePage = async () => {
+    if (!info) return;
+    try {
+      await api.openUrl(info.url);
+      toast("info", "已在浏览器打开下载页面");
+    } catch (e) {
+      toast("err", errorText(e));
+    }
+  };
+
+  const downloadAndInstall = async () => {
+    if (!info) return;
+    setBusy(true);
+    setError("");
+    setOutcome(null);
+    setProgress({ phase: "downloading", downloaded: 0, total: info.download_size || 0, message: `正在下载 ${info.download_name ?? "安装包"}…`, path: null });
+    try {
+      const downloaded = await api.downloadUpdate();
+      setProgress(downloaded);
+      if (!downloaded.path) {
+        throw new Error("下载完成但未返回安装包路径");
+      }
+      const result = await api.installUpdate(downloaded.path);
+      setOutcome(result);
+      setProgress({
+        phase: result.restart_required ? "restart" : "done",
+        downloaded: downloaded.downloaded,
+        total: downloaded.total,
+        message: result.message,
+        path: downloaded.path,
+      });
+      toast(result.exit_app ? "info" : "ok", result.message);
+    } catch (e) {
+      const text = errorText(e);
+      setError(text);
+      setProgress({ phase: "error", downloaded: 0, total: 0, message: `更新失败：${text}`, path: null });
+      toast("err", text);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const percent =
+    progress && progress.phase === "downloading" && progress.total > 0
+      ? Math.min(100, (progress.downloaded / progress.total) * 100)
+      : null;
+
   return (
     <Dialog
       title="检查更新"
@@ -787,25 +858,21 @@ export function CheckUpdateDialog({ onClose, toast }: { onClose: () => void; toa
       onClose={onClose}
       footer={
         <>
-          <button type="button" className="btn btn-default" disabled={loading} onClick={() => void check()}>
+          <button type="button" className="btn btn-default" disabled={loading || busy} onClick={() => void check()}>
             仅检查
           </button>
-          <button
-            type="button"
-            className="btn btn-primary"
-            disabled={!info}
-            onClick={async () => {
-              if (!info) return;
-              try {
-                await api.openUrl(info.url);
-                toast("info", "已在浏览器打开下载页面");
-              } catch (e) {
-                toast("err", errorText(e));
-              }
-            }}
-          >
-            检查并更新
+          <button type="button" className="btn btn-default" disabled={!info || busy} onClick={() => void openReleasePage()}>
+            打开发布页
           </button>
+          {info?.has_update && info.download_url ? (
+            <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void downloadAndInstall()}>
+              {busy ? "正在更新…" : "下载并安装"}
+            </button>
+          ) : (
+            <button type="button" className="btn btn-primary" disabled={!info || busy} onClick={() => void openReleasePage()}>
+              检查并更新
+            </button>
+          )}
         </>
       }
     >
@@ -834,6 +901,35 @@ export function CheckUpdateDialog({ onClose, toast }: { onClose: () => void; toa
             )}
           </div>
           {info.published_at && <div className="muted small" style={{ marginBottom: 8 }}>发布时间：{info.published_at}</div>}
+          {info.has_update && (
+            <div className="muted small" style={{ marginBottom: 8 }}>
+              {info.download_name
+                ? `安装包：${info.download_name}${info.download_size ? `（${humanBytes(info.download_size)}）` : ""}`
+                : "当前平台未找到自动安装包，将打开发布页手动下载"}
+            </div>
+          )}
+          {progress && (
+            <div className="update-progress">
+              <div className="update-progress-text">{progress.message}</div>
+              {progress.phase === "downloading" && (
+                <div className="progress">
+                  <div
+                    className="progress-bar"
+                    style={{ width: percent !== null ? `${percent}%` : "30%" }}
+                  />
+                </div>
+              )}
+              {progress.phase === "downloading" && progress.total > 0 && (
+                <div className="muted small">
+                  {humanBytes(progress.downloaded)} / {humanBytes(progress.total)}
+                  {percent !== null ? ` · ${percent.toFixed(1)}%` : ""}
+                </div>
+              )}
+              {outcome?.restart_required && (
+                <div className="notice ok">请手动重启应用以使用新版本。</div>
+              )}
+            </div>
+          )}
           {info.notes && (
             <textarea
               className="tbx mono small"

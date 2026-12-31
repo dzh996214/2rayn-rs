@@ -1640,3 +1640,29 @@ select.tbx {
 .sb-speed {
   margin-left: auto;
 }
+
+/* ---------- platform integration: update progress ---------- */
+.update-progress {
+  margin: calc(6 * var(--u)) 0;
+  padding: calc(8 * var(--u)) calc(10 * var(--u));
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.update-progress-text {
+  font-size: var(--fs-sm);
+  margin-bottom: calc(6 * var(--u));
+  word-break: break-word;
+}
+.progress {
+  height: calc(8 * var(--u));
+  min-height: 6px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+}
+.progress-bar {
+  height: 100%;
+  background: var(--primary);
+  border-radius: 999px;
+  transition: width 0.15s ease;
+}

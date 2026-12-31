@@ -34,6 +34,7 @@ use v2rayn_core::{
 
 pub mod geo;
 pub mod http_inbound;
+pub mod platform;
 pub mod routing;
 pub mod traffic;
 pub mod tun;
@@ -219,6 +220,22 @@ pub struct Settings {
     pub policy_mode: String,
     #[serde(default)]
     pub policy_group: String,
+    #[serde(default = "default_hotkey_show_window")]
+    pub hotkey_show_window: String,
+    #[serde(default)]
+    pub hotkey_toggle_node: String,
+    #[serde(default)]
+    pub hotkey_toggle_routing: String,
+    #[serde(default)]
+    pub hotkey_toggle_sysproxy: String,
+    #[serde(default)]
+    pub silent_start: bool,
+    #[serde(default = "default_true")]
+    pub notifications_enabled: bool,
+}
+
+fn default_hotkey_show_window() -> String {
+    "CommandOrControl+Shift+V".to_string()
 }
 
 fn default_main_layout() -> String {
@@ -276,6 +293,12 @@ impl Default for Settings {
             geosite_urls: String::new(),
             policy_mode: default_policy_mode(),
             policy_group: String::new(),
+            hotkey_show_window: default_hotkey_show_window(),
+            hotkey_toggle_node: String::new(),
+            hotkey_toggle_routing: String::new(),
+            hotkey_toggle_sysproxy: String::new(),
+            silent_start: false,
+            notifications_enabled: true,
         }
     }
 }
@@ -327,6 +350,7 @@ pub struct Snapshot {
     pub latency: HashMap<String, LatencyResult>,
     pub testing: Vec<String>,
     pub system_proxy_active: bool,
+    pub sys_proxy_error: Option<String>,
     pub preferred_entries: Vec<PreferredIpView>,
     pub routing_rules_parsed: Vec<RouteRuleView>,
     pub routing_error: Option<String>,
@@ -356,6 +380,9 @@ pub struct UpdateInfo {
     pub url: String,
     pub published_at: String,
     pub notes: String,
+    pub download_name: Option<String>,
+    pub download_url: Option<String>,
+    pub download_size: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -534,6 +561,7 @@ pub struct AppState {
     ruleset_warning: Mutex<Option<String>>,
     traffic: Arc<TrafficStats>,
     store_rev: AtomicU64,
+    platform: platform::PlatformState,
 }
 
 impl AppState {
@@ -559,6 +587,7 @@ impl AppState {
             ruleset_warning: Mutex::new(None),
             traffic,
             store_rev: AtomicU64::new(0),
+            platform: platform::PlatformState::default(),
         }
     }
 
@@ -866,94 +895,8 @@ fn load_store(data_dir: &PathBuf) -> Store {
     }
 }
 
-#[cfg(target_os = "windows")]
-mod sysproxy {
-    use std::os::windows::process::CommandExt;
-
-    const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    fn reg_add(value: &str, kind: &str, data: &str) -> Result<(), String> {
-        let output = std::process::Command::new("reg")
-            .args(["add", KEY, "/v", value, "/t", kind, "/d", data, "/f"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| format!("调用 reg 失败: {e}"))?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(format!(
-                "reg 写入失败: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ))
-        }
-    }
-
-    pub fn enable(socks_host_port: &str, http_host_port: Option<&str>) -> Result<(), String> {
-        let server = match http_host_port {
-            Some(http) => format!("http={http};https={http};socks={socks_host_port}"),
-            None => format!("socks={socks_host_port}"),
-        };
-        reg_add("ProxyEnable", "REG_DWORD", "1")?;
-        reg_add("ProxyServer", "REG_SZ", &server)?;
-        reg_add("ProxyOverride", "REG_SZ", "<local>")?;
-        notify_wininet();
-        Ok(())
-    }
-
-    pub fn disable() -> Result<(), String> {
-        reg_add("ProxyEnable", "REG_DWORD", "0")?;
-        notify_wininet();
-        Ok(())
-    }
-
-    fn notify_wininet() {
-        #[link(name = "wininet")]
-        unsafe extern "system" {
-            fn InternetSetOptionW(
-                h_internet: *mut core::ffi::c_void,
-                dw_option: u32,
-                lp_buffer: *mut core::ffi::c_void,
-                dw_buffer_length: u32,
-            ) -> i32;
-        }
-        const INTERNET_OPTION_SETTINGS_CHANGED: u32 = 39;
-        const INTERNET_OPTION_REFRESH: u32 = 37;
-        unsafe {
-            InternetSetOptionW(
-                std::ptr::null_mut(),
-                INTERNET_OPTION_SETTINGS_CHANGED,
-                std::ptr::null_mut(),
-                0,
-            );
-            InternetSetOptionW(
-                std::ptr::null_mut(),
-                INTERNET_OPTION_REFRESH,
-                std::ptr::null_mut(),
-                0,
-            );
-        }
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-mod sysproxy {
-    pub fn enable(_socks_host_port: &str, _http_host_port: Option<&str>) -> Result<(), String> {
-        Err("当前平台暂不支持自动设置系统代理（仅 Windows）".to_string())
-    }
-
-    pub fn disable() -> Result<(), String> {
-        Ok(())
-    }
-}
-
 fn clear_system_proxy(state: &AppState) {
-    if state.system_proxy_active.swap(false, Ordering::SeqCst) {
-        match sysproxy::disable() {
-            Ok(()) => tracing::info!("已恢复 Windows 系统代理设置"),
-            Err(e) => tracing::warn!("恢复系统代理失败: {e}"),
-        }
-    }
+    platform::clear_system_proxy(state);
 }
 
 fn hash_id(link: &str) -> String {
@@ -2456,6 +2399,7 @@ async fn build_snapshot_since(
         latency,
         testing,
         system_proxy_active: state.system_proxy_active.load(Ordering::SeqCst),
+        sys_proxy_error: state.platform.sys_proxy_error(),
         preferred_entries,
         routing_rules_parsed,
         routing_error,
@@ -2786,29 +2730,10 @@ async fn do_connect(
     if let Some(http_text) = &http_addr {
         tracing::info!("第二个本地入站监听 {http_text}（SOCKS5 + HTTP）");
     }
-    if cfg!(target_os = "windows") {
-        match sys_proxy_mode.as_str() {
-            "set" => {
-                let http_host_port = http_addr
-                    .as_deref()
-                    .map(|s| s.strip_prefix("http://").unwrap_or(s));
-                match sysproxy::enable(&addr.to_string(), http_host_port) {
-                    Ok(()) => {
-                        state.system_proxy_active.store(true, Ordering::SeqCst);
-                        tracing::info!(
-                            "已设置 Windows 系统代理（socks={addr}{}）",
-                            http_host_port
-                                .map(|h| format!(", http/https={h}"))
-                                .unwrap_or_default()
-                        );
-                    }
-                    Err(e) => tracing::warn!("设置系统代理失败: {e}"),
-                }
-            }
-            "clear" => clear_system_proxy(state),
-            _ => {}
-        }
+    if let Err(e) = platform::apply_sys_proxy_mode(state, &sys_proxy_mode).await {
+        tracing::warn!("设置系统代理失败: {e}");
     }
+    let notify_name = display_name.clone();
     *state.conn.lock().await = Some(ActiveConn {
         shutdown: Some(mtx),
         task: mixed_task,
@@ -2823,12 +2748,18 @@ async fn do_connect(
         relay,
         tun: tun_stack,
     });
+    platform::notify_state(
+        state,
+        "已连接",
+        &format!("已连接到节点「{notify_name}」（本地入站 127.0.0.1:{}）", addr.port()),
+    );
     Ok(build_snapshot(state).await)
 }
 
 async fn do_disconnect(state: &AppState) -> Result<Snapshot, String> {
     stop_conn(state).await;
     tracing::info!("已断开连接");
+    platform::notify_state(state, "已断开连接", "代理连接已断开");
     Ok(build_snapshot(state).await)
 }
 
@@ -3038,6 +2969,7 @@ async fn update_subscription_inner(
         }
     }
     state.save();
+    platform::notify_state(state, "订阅已更新", &result.message);
     Ok(result)
 }
 
@@ -3923,8 +3855,7 @@ fn qr_svg(text: String) -> Result<String, String> {
         .build())
 }
 
-#[tauri::command]
-fn check_update() -> Result<UpdateInfo, String> {
+fn fetch_latest_release() -> Result<UpdateInfo, String> {
     let current = env!("CARGO_PKG_VERSION").to_string();
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(15))
@@ -3948,6 +3879,23 @@ fn check_update() -> Result<UpdateInfo, String> {
         .to_string();
     let latest = if tag.is_empty() { current.clone() } else { tag };
     let has_update = version_newer(&latest, &current);
+    let assets: Vec<platform::UpdateAsset> = value
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    Some(platform::UpdateAsset {
+                        name: item.get("name")?.as_str()?.to_string(),
+                        url: item.get("browser_download_url")?.as_str()?.to_string(),
+                        size: item.get("size").and_then(|s| s.as_u64()).unwrap_or(0),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let picked = platform::pick_asset_for(platform_name(), &assets);
     Ok(UpdateInfo {
         current,
         latest,
@@ -3969,7 +3917,199 @@ fn check_update() -> Result<UpdateInfo, String> {
             .chars()
             .take(2000)
             .collect(),
+        download_name: picked.as_ref().map(|a| a.name.clone()),
+        download_url: picked.as_ref().map(|a| a.url.clone()),
+        download_size: picked.as_ref().map(|a| a.size).unwrap_or(0),
     })
+}
+
+#[tauri::command]
+fn check_update(state: State<'_, AppState>) -> Result<UpdateInfo, String> {
+    let info = fetch_latest_release()?;
+    if info.has_update {
+        if state.platform.should_notify_version(&info.latest) {
+            platform::notify_state(
+                &state,
+                "发现新版本",
+                &format!("v2rayN-Rust v{} 已发布（当前 v{}）", info.latest, info.current),
+            );
+        }
+    }
+    Ok(info)
+}
+
+#[tauri::command]
+async fn download_update(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<platform::UpdateProgress, String> {
+    let info = fetch_latest_release()?;
+    let (Some(name), Some(url)) = (info.download_name.clone(), info.download_url.clone()) else {
+        return Err("未找到适用于当前系统的安装包，请前往发布页手动下载".to_string());
+    };
+    if !info.has_update {
+        return Err(format!("当前已是最新版本 v{}", info.current));
+    }
+    let dest = state.data_dir.join("updates").join(&name);
+    let progress_event = |phase: &str, downloaded: u64, total: u64, message: String, path: Option<String>| {
+        platform::UpdateProgress {
+            phase: phase.to_string(),
+            downloaded,
+            total,
+            message,
+            path,
+        }
+    };
+    platform::emit_update_progress(
+        &app,
+        &progress_event(
+            "downloading",
+            0,
+            info.download_size,
+            format!("正在下载 {name}…"),
+            None,
+        ),
+    );
+    let app_for_task = app.clone();
+    let dest_for_task = dest.clone();
+    let url_for_task = url.clone();
+    let total_hint = info.download_size;
+    let download_result = tauri::async_runtime::spawn_blocking(move || {
+        let mut last_emit = Instant::now();
+        platform::download_file_with_progress(&url_for_task, &dest_for_task, |downloaded, total| {
+            if last_emit.elapsed() < Duration::from_millis(120) {
+                return;
+            }
+            last_emit = Instant::now();
+            let total = if total > 0 { total } else { total_hint };
+            let message = if total > 0 {
+                format!("正在下载 {name}… {:.1}%", downloaded as f64 * 100.0 / total as f64)
+            } else {
+                format!("正在下载 {name}… {} KB", downloaded / 1024)
+            };
+            platform::emit_update_progress(
+                &app_for_task,
+                &platform::UpdateProgress {
+                    phase: "downloading".to_string(),
+                    downloaded,
+                    total,
+                    message,
+                    path: None,
+                },
+            );
+        })
+    })
+    .await
+    .map_err(|e| format!("下载任务失败: {e}"))?;
+
+    match download_result {
+        Ok(bytes) => {
+            let message = format!("安装包已下载到 {}", dest.display());
+            let progress = progress_event(
+                "downloaded",
+                bytes,
+                bytes,
+                message,
+                Some(dest.to_string_lossy().to_string()),
+            );
+            platform::emit_update_progress(&app, &progress);
+            tracing::info!("{}", progress.message);
+            platform::notify_state(
+                &state,
+                "更新已下载",
+                &format!("v{} 安装包已下载完成，可在检查更新窗口安装", info.latest),
+            );
+            Ok(progress)
+        }
+        Err(e) => {
+            tracing::warn!("下载更新失败: {e}");
+            platform::emit_update_progress(
+                &app,
+                &platform::UpdateProgress {
+                    phase: "error".to_string(),
+                    message: e.clone(),
+                    ..Default::default()
+                },
+            );
+            platform::notify_state(&state, "更新下载失败", &e);
+            Err(e)
+        }
+    }
+}
+
+#[tauri::command]
+async fn install_update(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<platform::InstallOutcome, String> {
+    let package = PathBuf::from(path.trim());
+    if !package.is_file() {
+        return Err(format!("安装包不存在: {}", package.display()));
+    }
+    platform::emit_update_progress(
+        &app,
+        &platform::UpdateProgress {
+            phase: "installing".to_string(),
+            message: "正在启动安装程序…".to_string(),
+            path: Some(package.to_string_lossy().to_string()),
+            ..Default::default()
+        },
+    );
+    let outcome = match platform::install_update(&package) {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            tracing::warn!("安装更新失败: {e}");
+            platform::emit_update_progress(
+                &app,
+                &platform::UpdateProgress {
+                    phase: "error".to_string(),
+                    message: e.clone(),
+                    ..Default::default()
+                },
+            );
+            platform::notify_state(&state, "更新安装失败", &e);
+            return Err(e);
+        }
+    };
+    tracing::info!("{}", outcome.message);
+    platform::emit_update_progress(
+        &app,
+        &platform::UpdateProgress {
+            phase: if outcome.restart_required { "restart" } else { "done" }.to_string(),
+            message: outcome.message.clone(),
+            path: Some(package.to_string_lossy().to_string()),
+            ..Default::default()
+        },
+    );
+    platform::notify_state(&state, "更新已就绪", &outcome.message);
+    if outcome.exit_app {
+        stop_conn(&state).await;
+        clear_system_proxy(&state);
+        let handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            handle.exit(0);
+        });
+    }
+    Ok(outcome)
+}
+
+#[tauri::command]
+async fn restart_as_admin(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    stop_conn(&state).await;
+    clear_system_proxy(&state);
+    platform::spawn_elevated_restart(&app)?;
+    tracing::info!("正在以管理员身份重启应用…");
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        handle.exit(0);
+    });
+    Ok(())
 }
 
 fn version_newer(latest: &str, current: &str) -> bool {
@@ -4052,34 +4192,13 @@ async fn set_sys_proxy_mode(state: State<'_, AppState>, mode: String) -> Result<
     }
     state.save();
     tracing::info!("系统代理设置改变 - {mode}");
-    if cfg!(target_os = "windows") {
-        match mode {
-            "set" => {
-                let conn = state.conn.lock().await;
-                if let Some(active) = conn.as_ref() {
-                    let socks = active.addr.trim_start_matches("mixed://").trim_start_matches("socks5://");
-                    let http = active
-                        .http_addr
-                        .as_deref()
-                        .map(|s| s.trim_start_matches("http://").to_string())
-                        .or_else(|| Some(socks.to_string()));
-                    match sysproxy::enable(socks, http.as_deref()) {
-                        Ok(()) => {
-                            state.system_proxy_active.store(true, Ordering::SeqCst);
-                            tracing::info!("已设置 Windows 系统代理（socks={socks}）");
-                        }
-                        Err(e) => tracing::warn!("设置系统代理失败: {e}"),
-                    }
-                }
-            }
-            "clear" => clear_system_proxy(&state),
-            "pac" => tracing::warn!("当前版本暂不支持 Pac 模式"),
-            _ => {}
-        }
-    } else if mode == "pac" {
-        tracing::warn!("当前版本暂不支持 Pac 模式");
+    let result = platform::apply_sys_proxy_mode(&state, mode).await;
+    if let Err(e) = &result {
+        tracing::warn!("应用系统代理模式失败: {e}");
     }
-    Ok(build_snapshot(&state).await)
+    let snapshot = build_snapshot(&state).await;
+    result?;
+    Ok(snapshot)
 }
 
 #[tauri::command]
@@ -4198,6 +4317,7 @@ async fn disconnect(state: State<'_, AppState>) -> Result<Snapshot, String> {
 
 #[tauri::command]
 async fn update_settings(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     mut settings: Settings,
 ) -> Result<Snapshot, String> {
@@ -4272,6 +4392,25 @@ async fn update_settings(
         other => return Err(format!("未知的节点选择策略: {other}（支持 off / auto / balance）")),
     };
     settings.policy_group = settings.policy_group.trim().to_string();
+    settings.hotkey_show_window = settings.hotkey_show_window.trim().to_string();
+    settings.hotkey_toggle_node = settings.hotkey_toggle_node.trim().to_string();
+    settings.hotkey_toggle_routing = settings.hotkey_toggle_routing.trim().to_string();
+    settings.hotkey_toggle_sysproxy = settings.hotkey_toggle_sysproxy.trim().to_string();
+    #[cfg(desktop)]
+    for (label, value) in [
+        ("显示/隐藏主窗口", &settings.hotkey_show_window),
+        ("切换活动节点", &settings.hotkey_toggle_node),
+        ("切换路由模式", &settings.hotkey_toggle_routing),
+        ("开关系统代理", &settings.hotkey_toggle_sysproxy),
+    ] {
+        if !value.is_empty() {
+            value
+                .parse::<tauri_plugin_global_shortcut::Shortcut>()
+                .map_err(|e| {
+                    format!("热键「{label}」格式无效: {e}（示例: CommandOrControl+Shift+V）")
+                })?;
+        }
+    }
     let log_to_file = settings.log_to_file;
     {
         let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
@@ -4284,6 +4423,10 @@ async fn update_settings(
         None
     });
     state.traffic.flush();
+    #[cfg(desktop)]
+    platform::apply_global_shortcuts(&app);
+    #[cfg(not(desktop))]
+    let _ = &app;
     tracing::info!("设置已保存");
     Ok(build_snapshot(&state).await)
 }
@@ -4384,21 +4527,33 @@ fn clear_latency(state: State<'_, AppState>) -> Result<(), String> {
 
 #[tauri::command]
 fn get_autostart(app: tauri::AppHandle) -> Result<bool, String> {
-    #[cfg(desktop)]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        let _ = &app;
+        return platform::autostart_is_enabled();
+    }
+    #[cfg(target_os = "macos")]
     {
         use tauri_plugin_autostart::ManagerExt;
         return app.autolaunch().is_enabled().map_err(|e| e.to_string());
     }
     #[cfg(not(desktop))]
     {
-        let _ = app;
+        let _ = &app;
         Ok(false)
     }
 }
 
 #[tauri::command]
 fn set_autostart(app: tauri::AppHandle, enabled: bool) -> Result<bool, String> {
-    #[cfg(desktop)]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        let _ = &app;
+        platform::autostart_set(enabled).map_err(|e| format!("设置开机自启失败: {e}"))?;
+        tracing::info!("开机自启已{}（静默启动 --silent）", if enabled { "开启" } else { "关闭" });
+        return Ok(enabled);
+    }
+    #[cfg(target_os = "macos")]
     {
         use tauri_plugin_autostart::ManagerExt;
         let manager = app.autolaunch();
@@ -4666,82 +4821,22 @@ fn show_main_window(app: &tauri::AppHandle) {
     }
 }
 
-#[cfg(desktop)]
-fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
-    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
-    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-
-    let show = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
-    let toggle = MenuItem::with_id(app, "toggle", "连接 / 断开", true, None::<&str>)?;
-    let separator = PredefinedMenuItem::separator(app)?;
-    let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &toggle, &separator, &quit])?;
-    let mut builder = TrayIconBuilder::with_id("main-tray")
-        .menu(&menu)
-        .show_menu_on_left_click(false)
-        .tooltip("v2rayN Rust")
-        .on_menu_event(|app, event| match event.id().as_ref() {
-            "show" => show_main_window(app),
-            "toggle" => {
-                let app = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    let state = app.state::<AppState>();
-                    let connected = {
-                        let guard = state.conn.lock().await;
-                        guard
-                            .as_ref()
-                            .map(|active| !active.task.is_finished())
-                            .unwrap_or(false)
-                    };
-                    let result = if connected {
-                        do_disconnect(&state).await
-                    } else {
-                        do_connect(&state, None, None).await
-                    };
-                    if let Err(e) = result {
-                        tracing::error!("托盘操作失败: {e}");
-                    }
-                });
-            }
-            "quit" => {
-                let app = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    if let Some(state) = app.try_state::<AppState>() {
-                        stop_conn(&state).await;
-                        clear_system_proxy(&state);
-                    }
-                    app.exit(0);
-                });
-            }
-            _ => {}
-        })
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = event
-            {
-                show_main_window(tray.app_handle());
-            }
-        });
-    if let Some(icon) = app.default_window_icon() {
-        builder = builder.icon(icon.clone());
-    }
-    builder.build(app)?;
-    Ok(())
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let mut builder = tauri::Builder::default();
     #[cfg(desktop)]
     {
-        builder = builder.plugin(tauri_plugin_autostart::init(
-            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-            None,
-        ));
+        builder = builder
+            .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+                show_main_window(app);
+            }))
+            .plugin(tauri_plugin_autostart::init(
+                tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+                None,
+            ))
+            .plugin(tauri_plugin_global_shortcut::Builder::new().build());
     }
+    builder = builder.plugin(tauri_plugin_notification::init());
     #[cfg(target_os = "android")]
     {
         builder = builder.plugin(
@@ -4773,11 +4868,19 @@ pub fn run() {
                 .resource_dir()
                 .unwrap_or_else(|_| PathBuf::from("."));
             let state = AppState::new(data_dir, logs, resource_dir);
+            let silent_arg = std::env::args().any(|arg| arg == "--silent");
+            let start_hidden = silent_arg || {
+                let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+                store.settings.silent_start
+            };
             tracing::info!(
-                "v2rayN Rust {} 已启动 ({})",
+                "v2rayN Rust {} 已启动 ({}){}",
                 env!("CARGO_PKG_VERSION"),
-                platform_name()
+                platform_name(),
+                if silent_arg { " --silent" } else { "" }
             );
+            #[cfg(desktop)]
+            state.platform.set_app(app.handle().clone());
             app.manage(state);
             {
                 let handle = app.handle().clone();
@@ -4797,13 +4900,26 @@ pub fn run() {
                         "v2rayN - V{} - X64",
                         env!("CARGO_PKG_VERSION")
                     ));
+                    if start_hidden {
+                        let _ = window.hide();
+                    }
                     #[cfg(target_os = "windows")]
                     tune_webview_memory(&window);
                 }
-                if let Err(e) = setup_tray(app) {
+                if let Err(e) = platform::setup_tray(app) {
                     tracing::warn!("初始化系统托盘失败: {e}");
                 }
+                platform::apply_global_shortcuts(app.handle());
+                let tray_handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        platform::refresh_tray_menu(&tray_handle);
+                    }
+                });
             }
+            #[cfg(not(desktop))]
+            let _ = start_hidden;
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -4860,6 +4976,9 @@ pub fn run() {
             qr_svg,
             exit_app,
             check_update,
+            download_update,
+            install_update,
+            restart_as_admin,
             open_data_dir,
             open_url,
             set_sys_proxy_mode,
