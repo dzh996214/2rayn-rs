@@ -21,6 +21,35 @@ export interface NodeInfo {
   preferred_ip: string | null;
 }
 
+export interface Subscription {
+  id: string;
+  remarks: string;
+  url: string;
+  enabled: boolean;
+  auto_update_interval: number;
+  alias_filter: string;
+  user_agent: string;
+  pre_resolve: boolean;
+  headers: string;
+  memo: string;
+  sub_type: string;
+}
+
+export interface RoutingItemView {
+  id: string;
+  remarks: string;
+  active: boolean;
+}
+
+export interface UpdateInfo {
+  current: string;
+  latest: string;
+  has_update: boolean;
+  url: string;
+  published_at: string;
+  notes: string;
+}
+
 export interface PreferredIpView {
   key: string;
   address: string;
@@ -50,6 +79,7 @@ export interface Settings {
   test_url: string;
   test_timeout_secs: number;
   system_proxy: boolean;
+  sys_proxy_mode: string;
   minimize_to_tray: boolean;
   chain_proxy: string;
   trojan_fallback: string;
@@ -61,6 +91,8 @@ export interface Settings {
   routing_rules: string;
   routing_mode: string;
   tun_enabled: boolean;
+  double_click_activate: boolean;
+  main_layout: string;
 }
 
 export interface LatencyResult {
@@ -108,6 +140,8 @@ export interface Snapshot {
   tun_active: boolean;
   tun_error: string | null;
   ruleset: RulesetStatus;
+  subscriptions: Subscription[];
+  routing_items: RoutingItemView[];
 }
 
 export interface ImportResult {
@@ -119,32 +153,54 @@ export interface ImportResult {
 
 export const api = {
   snapshot: () => invoke<Snapshot>("get_snapshot"),
-  importLinks: (text: string, source?: string) =>
+  importLinks: (text: string, source?: string | null) =>
     invoke<ImportResult>("import_links", { text, source: source ?? null }),
-  importSubscription: (url: string) => invoke<ImportResult>("import_subscription", { url }),
   importClipboard: () => invoke<ImportResult>("import_clipboard"),
-  updateSubscription: (url: string) => invoke<ImportResult>("update_subscription", { url }),
-  removeSubscription: (url: string) => invoke<Snapshot>("remove_subscription", { url }),
+  addSubscription: (remarks: string, url: string) =>
+    invoke<Snapshot>("add_subscription", { remarks, url }),
+  editSubscription: (sub: Subscription) => invoke<Snapshot>("edit_subscription", { sub }),
+  updateSubscription: (id: string) => invoke<Snapshot>("update_subscription", { id }),
+  updateAllSubscriptions: () => invoke<string>("update_all_subscriptions"),
+  removeSubscription: (id: string) => invoke<Snapshot>("remove_subscription", { id }),
   removeNodes: (ids: string[]) => invoke<Snapshot>("remove_nodes", { ids }),
   removeNode: (id: string) => invoke<Snapshot>("remove_node", { id }),
+  updateNode: (id: string, link: string, source: string | null) =>
+    invoke<Snapshot>("update_node", { id, link, source }),
+  cloneNode: (id: string) => invoke<Snapshot>("clone_node", { id }),
+  moveNode: (id: string, to: "top" | "up" | "down" | "bottom") =>
+    invoke<Snapshot>("move_node", { id, to }),
+  moveNodeToSub: (id: string, subId: string | null) =>
+    invoke<Snapshot>("move_node_to_sub", { id, subId }),
+  removeDuplicateNodes: () => invoke<Snapshot>("remove_duplicate_nodes"),
+  removeInsecureNodes: () => invoke<Snapshot>("remove_insecure_nodes"),
+  removeInvalidNodes: () => invoke<Snapshot>("remove_invalid_nodes"),
+  sortNodesByDelay: () => invoke<Snapshot>("sort_nodes_by_delay"),
   selectNode: (id: string | null) => invoke<Snapshot>("select_node", { id }),
   connect: (id?: string, port?: number) =>
     invoke<Snapshot>("connect", { id: id ?? null, port: port ?? null }),
   disconnect: () => invoke<Snapshot>("disconnect"),
   updateSettings: (settings: Settings) => invoke<Snapshot>("update_settings", { settings }),
+  setSysProxyMode: (mode: string) => invoke<Snapshot>("set_sys_proxy_mode", { mode }),
   testNodes: (ids?: string[]) => invoke<number>("test_nodes", { ids: ids ?? null }),
+  testTcping: (ids?: string[]) => invoke<number>("test_tcping", { ids: ids ?? null }),
   clearLatency: () => invoke<void>("clear_latency"),
   getAutostart: () => invoke<boolean>("get_autostart"),
   setAutostart: (enabled: boolean) => invoke<boolean>("set_autostart", { enabled }),
   clearLogs: () => invoke<void>("clear_logs"),
-  parsePreferredIps: (text: string) =>
-    invoke<PreferredIpView[]>("parse_preferred_ips", { text }),
+  parsePreferredIps: (text: string) => invoke<PreferredIpView[]>("parse_preferred_ips", { text }),
   setNodePreferredIp: (id: string, key: string | null) =>
     invoke<Snapshot>("set_node_preferred_ip", { id, key }),
   testDoh: (domain?: string) => invoke<string[]>("test_doh", { domain: domain ?? null }),
-  previewRoutingRules: (text: string) =>
-    invoke<RouteRuleView[]>("preview_routing_rules", { text }),
+  previewRoutingRules: (text: string) => invoke<RouteRuleView[]>("preview_routing_rules", { text }),
   updateRulesets: () => invoke<Snapshot>("update_rulesets"),
+  exportNodeConfig: (id: string) => invoke<string>("export_node_config", { id }),
+  exportNodeConfigToFile: (id: string) => invoke<string>("export_node_config_to_file", { id }),
+  exportLinksBase64: (ids: string[]) => invoke<string>("export_links_base64", { ids }),
+  qrSvg: (text: string) => invoke<string>("qr_svg", { text }),
+  checkUpdate: () => invoke<UpdateInfo>("check_update"),
+  openDataDir: () => invoke<string>("open_data_dir"),
+  openUrl: (url: string) => invoke<void>("open_url", { url }),
+  exitApp: () => invoke<void>("exit_app"),
 };
 
 export function errorText(err: unknown): string {
@@ -174,16 +230,10 @@ export async function copyText(text: string): Promise<boolean> {
   }
 }
 
-export function formatTime(ts: number): string {
-  const d = new Date(ts);
-  const pad = (n: number) => n.toString().padStart(2, "0");
-  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
-}
-
 const PROTOCOL_LABEL: Record<string, string> = {
   vless: "VLESS",
   trojan: "Trojan",
-  ss: "SS",
+  ss: "Shadowsocks",
   vmess: "VMess",
   hy2: "Hysteria2",
   tuic: "TUIC",
@@ -192,28 +242,37 @@ const PROTOCOL_LABEL: Record<string, string> = {
   anytls: "AnyTLS",
 };
 
+export function configTypeLabel(protocol: string): string {
+  return PROTOCOL_LABEL[protocol] ?? protocol.toUpperCase();
+}
+
 export function protocolLabel(p: string): string {
   return PROTOCOL_LABEL[p] ?? p.toUpperCase();
 }
 
-export function platformLabel(platform: string): string {
-  switch (platform) {
-    case "windows":
-      return "Windows";
-    case "macos":
-      return "macOS";
-    case "linux":
-      return "Linux";
-    case "android":
-      return "Android";
-    case "ios":
-      return "iOS";
-    default:
-      return platform;
+export function humanBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let value = bytes;
+  let idx = 0;
+  while (value >= 1024 && idx < units.length - 1) {
+    value /= 1024;
+    idx += 1;
   }
+  const text = idx === 0 ? value.toFixed(0) : value.toFixed(2);
+  return `${text}${units[idx]}`;
 }
 
-export interface Notice {
-  kind: "ok" | "err" | "info";
-  text: string;
+export function nodeSummary(node: NodeInfo): string {
+  const type = configTypeLabel(node.protocol);
+  const parts = node.server.includes(":")
+    ? node.server.split(":")
+    : node.server.split(".");
+  const addr =
+    parts.length > 2
+      ? `${parts[0]}***${parts[parts.length - 1]}`
+      : parts.length > 1
+        ? `***${parts[parts.length - 1]}`
+        : node.server;
+  return `[${type}] ${node.name}(${addr}:${node.port})`;
 }

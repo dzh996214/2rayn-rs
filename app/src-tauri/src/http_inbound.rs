@@ -63,6 +63,87 @@ impl HttpProxyServer {
     }
 }
 
+/// Mixed local inbound: accepts both SOCKS5 and HTTP proxy connections on one port.
+/// SOCKS5 connections are relayed to an internal core SOCKS5 listener; HTTP requests are
+/// served in-process.
+pub struct MixedServer {
+    listener: TcpListener,
+    outbound: Arc<dyn Outbound>,
+    socks_upstream: SocketAddr,
+}
+
+impl MixedServer {
+    pub fn new(
+        listener: TcpListener,
+        outbound: Arc<dyn Outbound>,
+        socks_upstream: SocketAddr,
+    ) -> Self {
+        Self {
+            listener,
+            outbound,
+            socks_upstream,
+        }
+    }
+
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+
+    pub async fn run_with_shutdown<F: Future<Output = ()>>(self, shutdown: F) {
+        let MixedServer {
+            listener,
+            outbound,
+            socks_upstream,
+        } = self;
+        tokio::pin!(shutdown);
+        loop {
+            tokio::select! {
+                _ = &mut shutdown => break,
+                res = listener.accept() => {
+                    match res {
+                        Ok((stream, peer)) => {
+                            let outbound = outbound.clone();
+                            tokio::spawn(async move {
+                                handle_mixed(stream, outbound, socks_upstream, peer).await;
+                            });
+                        }
+                        Err(e) => tracing::warn!("混合入站 accept 失败: {e}"),
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn handle_mixed(
+    mut stream: TcpStream,
+    outbound: Arc<dyn Outbound>,
+    socks_upstream: SocketAddr,
+    peer: SocketAddr,
+) {
+    let mut first = [0u8; 1];
+    match stream.peek(&mut first).await {
+        Ok(0) => return,
+        Ok(_) => {}
+        Err(e) => {
+            tracing::debug!("混合入站读取首字节失败 {peer}: {e}");
+            return;
+        }
+    }
+    if first[0] == 0x05 {
+        match TcpStream::connect(socks_upstream).await {
+            Ok(mut upstream) => {
+                if let Err(e) = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await {
+                    tracing::debug!("SOCKS5 中继连接 {peer} 结束: {e}");
+                }
+            }
+            Err(e) => tracing::warn!("连接内部 SOCKS5 监听失败: {e}"),
+        }
+    } else if let Err(e) = handle_connection(stream, outbound).await {
+        tracing::debug!("HTTP 代理连接 {peer} 结束: {e}");
+    }
+}
+
 fn find_head_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
 }

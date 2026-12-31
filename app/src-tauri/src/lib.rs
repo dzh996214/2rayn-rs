@@ -15,7 +15,7 @@ use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use tauri::{Manager, State};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Semaphore, Mutex as AsyncMutex};
 use url::Url;
 use v2rayn_core::dns::DohResolver;
@@ -36,7 +36,6 @@ pub mod geo;
 pub mod http_inbound;
 pub mod routing;
 pub mod tun;
-use http_inbound::HttpProxyServer;
 use geo::DbMeta;
 use routing::{
     geo_codes, parse_rules, rule_views, uses_geo_rules, GeoRules, RouteAction, RouteRuleView,
@@ -105,6 +104,35 @@ pub struct Node {
     pub preferred_ip: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Subscription {
+    pub id: String,
+    #[serde(default)]
+    pub remarks: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub auto_update_interval: u32,
+    #[serde(default)]
+    pub alias_filter: String,
+    #[serde(default)]
+    pub user_agent: String,
+    #[serde(default)]
+    pub pre_resolve: bool,
+    #[serde(default)]
+    pub headers: String,
+    #[serde(default)]
+    pub memo: String,
+    #[serde(default)]
+    pub sub_type: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
 fn default_listen_port() -> u16 {
     DEFAULT_LISTEN_PORT
 }
@@ -167,6 +195,12 @@ pub struct Settings {
     pub routing_mode: String,
     #[serde(default)]
     pub tun_enabled: bool,
+    #[serde(default)]
+    pub sys_proxy_mode: String,
+    #[serde(default = "default_true")]
+    pub double_click_activate: bool,
+    #[serde(default)]
+    pub main_layout: String,
 }
 
 const DEFAULT_ROUTING_RULES: &str = "# 局域网与回环直连\nip:127.0.0.0/8,direct\nip:10.0.0.0/8,direct\nip:172.16.0.0/12,direct\nip:192.168.0.0/16,direct\nip:169.254.0.0/16,direct\n# GeoIP / GeoSite 规则集（绕过大陆：私有地址与国内 IP / 域名直连；需「更新规则集」，未下载时退回下方静态列表）\ngeoip:private,direct\ngeoip:cn,direct\ngeosite:private,direct\ngeosite:cn,direct\n# 国内常见域名直连（静态回退）\ndomain:cn,direct\ndomain:baidu.com,direct\ndomain:qq.com,direct\ndomain:weixin.qq.com,direct\ndomain:tencent.com,direct\ndomain:taobao.com,direct\ndomain:tmall.com,direct\ndomain:alipay.com,direct\ndomain:alicdn.com,direct\ndomain:aliyun.com,direct\ndomain:aliyuncs.com,direct\ndomain:jd.com,direct\ndomain:163.com,direct\ndomain:126.com,direct\ndomain:bilibili.com,direct\ndomain:hdslb.com,direct\ndomain:zhihu.com,direct\ndomain:weibo.com,direct\ndomain:sina.com.cn,direct\ndomain:sohu.com,direct\ndomain:douyin.com,direct\ndomain:bytedance.com,direct\ndomain:toutiao.com,direct\ndomain:iqiyi.com,direct\ndomain:youku.com,direct\ndomain:meituan.com,direct\ndomain:xiaomi.com,direct\ndomain:huawei.com,direct\ndomain:12306.cn,direct\ndomain:gov.cn,direct\ndomain:edu.cn,direct";
@@ -208,6 +242,9 @@ impl Default for Settings {
             routing_rules: default_routing_rules(),
             routing_mode: default_routing_mode(),
             tun_enabled: false,
+            sys_proxy_mode: "set".to_string(),
+            double_click_activate: true,
+            main_layout: "horizontal".to_string(),
         }
     }
 }
@@ -220,6 +257,8 @@ pub struct Store {
     pub selected_id: Option<String>,
     #[serde(default)]
     pub settings: Settings,
+    #[serde(default)]
+    pub subscriptions: Vec<Subscription>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -261,6 +300,25 @@ pub struct Snapshot {
     pub tun_active: bool,
     pub tun_error: Option<String>,
     pub ruleset: RulesetStatus,
+    pub subscriptions: Vec<Subscription>,
+    pub routing_items: Vec<RoutingItemView>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RoutingItemView {
+    pub id: String,
+    pub remarks: String,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateInfo {
+    pub current: String,
+    pub latest: String,
+    pub has_update: bool,
+    pub url: String,
+    pub published_at: String,
+    pub notes: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -381,6 +439,8 @@ impl Write for LogLineWriter {
 struct ActiveConn {
     shutdown: Option<oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<()>,
+    socks_shutdown: Option<oneshot::Sender<()>>,
+    socks_task: tokio::task::JoinHandle<()>,
     http_shutdown: Option<oneshot::Sender<()>>,
     http_task: Option<tokio::task::JoinHandle<()>>,
     addr: String,
@@ -613,6 +673,70 @@ impl AppState {
     }
 }
 
+fn subscription_default_name(url: &str, index: usize) -> String {
+    Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_string()))
+        .filter(|h| !h.is_empty())
+        .map(|h| format!("订阅 {h}"))
+        .unwrap_or_else(|| format!("订阅 {index}"))
+}
+
+fn migrate_store(store: &mut Store) {
+    if store.subscriptions.is_empty() {
+        let mut sources: Vec<String> = Vec::new();
+        for node in &store.nodes {
+            if let Some(src) = &node.source {
+                if src != "clipboard" && !src.is_empty() && !sources.contains(src) {
+                    sources.push(src.clone());
+                }
+            }
+        }
+        for (idx, src) in sources.iter().enumerate() {
+            let id = format!("sub-{}", &hash_id(src)[..12]);
+            store.subscriptions.push(Subscription {
+                id: id.clone(),
+                remarks: subscription_default_name(src, idx + 1),
+                url: src.clone(),
+                enabled: true,
+                auto_update_interval: 0,
+                alias_filter: String::new(),
+                user_agent: String::new(),
+                pre_resolve: false,
+                headers: String::new(),
+                memo: String::new(),
+                sub_type: String::new(),
+            });
+            for node in store.nodes.iter_mut() {
+                if node.source.as_deref() == Some(src.as_str()) {
+                    node.source = Some(id.clone());
+                }
+            }
+        }
+    }
+    let sub_ids: HashSet<String> = store.subscriptions.iter().map(|s| s.id.clone()).collect();
+    for node in store.nodes.iter_mut() {
+        let drop_source = match node.source.as_deref() {
+            None => false,
+            Some("clipboard") => true,
+            Some(src) => !sub_ids.contains(src),
+        };
+        if drop_source {
+            node.source = None;
+        }
+    }
+    if store.settings.sys_proxy_mode.is_empty() {
+        store.settings.sys_proxy_mode = if store.settings.system_proxy {
+            "set".to_string()
+        } else {
+            "clear".to_string()
+        };
+    }
+    if store.settings.main_layout.is_empty() {
+        store.settings.main_layout = "horizontal".to_string();
+    }
+}
+
 fn load_store(data_dir: &PathBuf) -> Store {
     let path = data_dir.join("store.json");
     match fs::read_to_string(&path) {
@@ -627,6 +751,7 @@ fn load_store(data_dir: &PathBuf) -> Store {
                 if store.settings.test_timeout_secs == 0 {
                     store.settings.test_timeout_secs = default_test_timeout();
                 }
+                migrate_store(&mut store);
                 store
             }
             Err(e) => {
@@ -1122,10 +1247,13 @@ fn apply_import(state: &AppState, new_nodes: Vec<Node>, parse_errors: Vec<String
     }
 }
 
-fn fetch_subscription(url: &str) -> Result<String, String> {
+fn fetch_subscription_with_ua(url: &str, user_agent: Option<&str>) -> Result<String, String> {
+    let ua = user_agent
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("v2rayN-Rust/{}", env!("CARGO_PKG_VERSION")));
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(25))
-        .user_agent("v2rayN-Rust/0.2")
+        .user_agent(&ua)
         .build();
     let resp = agent
         .get(url)
@@ -1616,6 +1744,7 @@ async fn geo_for_settings(state: &AppState, settings: &Settings) -> Option<Arc<G
     state.geo_rules(&geo_codes(&rules)).await
 }
 
+#[cfg(test)]
 async fn prepare_node_outbound(
     node: &Node,
     settings: &Settings,
@@ -1852,6 +1981,27 @@ async fn build_snapshot(state: &AppState) -> Snapshot {
         Ok(rules) => (rule_views(&rules), None),
         Err(e) => (Vec::new(), Some(e)),
     };
+    let subscriptions = {
+        let guard = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        guard.subscriptions.clone()
+    };
+    let routing_items = vec![
+        RoutingItemView {
+            id: ROUTING_MODE_BYPASS.to_string(),
+            remarks: "绕过大陆(Whitelist)".to_string(),
+            active: settings.routing_mode == ROUTING_MODE_BYPASS,
+        },
+        RoutingItemView {
+            id: ROUTING_MODE_BLACKLIST.to_string(),
+            remarks: "黑名单(Blacklist)".to_string(),
+            active: settings.routing_mode == ROUTING_MODE_BLACKLIST,
+        },
+        RoutingItemView {
+            id: ROUTING_MODE_GLOBAL.to_string(),
+            remarks: "全局(Global)".to_string(),
+            active: settings.routing_mode == ROUTING_MODE_GLOBAL,
+        },
+    ];
     Snapshot {
         nodes,
         selected_id,
@@ -1878,6 +2028,8 @@ async fn build_snapshot(state: &AppState) -> Snapshot {
             .unwrap_or_else(|e| e.into_inner())
             .clone(),
         ruleset: state.ruleset_status(),
+        subscriptions,
+        routing_items,
     }
 }
 
@@ -1885,6 +2037,9 @@ async fn stop_conn(state: &AppState) {
     let mut guard = state.conn.lock().await;
     if let Some(mut active) = guard.take() {
         if let Some(tx) = active.shutdown.take() {
+            let _ = tx.send(());
+        }
+        if let Some(tx) = active.socks_shutdown.take() {
             let _ = tx.send(());
         }
         if let Some(tx) = active.http_shutdown.take() {
@@ -1895,6 +2050,12 @@ async fn stop_conn(state: &AppState) {
             .is_err()
         {
             active.task.abort();
+        }
+        if tokio::time::timeout(Duration::from_secs(2), &mut active.socks_task)
+            .await
+            .is_err()
+        {
+            active.socks_task.abort();
         }
         if let Some(mut http_task) = active.http_task.take() {
             if tokio::time::timeout(Duration::from_secs(2), &mut http_task)
@@ -1947,7 +2108,7 @@ async fn do_connect(
         let settings = store.settings.clone();
         (node, listen_port, http_port, socks_auth, settings)
     };
-    let use_system_proxy = settings.system_proxy;
+    let sys_proxy_mode = settings.sys_proxy_mode.clone();
     if !node.supported {
         let message = node
             .error
@@ -1988,14 +2149,14 @@ async fn do_connect(
     }
     *state.tun_error.lock().unwrap_or_else(|e| e.into_inner()) = tun_error;
     let auth_enabled = socks_auth.is_some();
-    let server = Socks5Server::bind(("127.0.0.1", listen_port), socks_auth, socks_outbound)
+    let server = Socks5Server::bind(("127.0.0.1", 0), socks_auth, socks_outbound)
         .await
         .map_err(|e| {
-            let message = format!("启动 SOCKS5 入站失败（127.0.0.1:{listen_port}）: {e}");
+            let message = format!("启动内部 SOCKS5 服务失败: {e}");
             tracing::error!("{message}");
             message
         })?;
-    let addr = server.local_addr().map_err(|e| e.to_string())?;
+    let socks_internal = server.local_addr().map_err(|e| e.to_string())?;
     let (tx, rx) = oneshot::channel::<()>();
     let task = tokio::spawn(async move {
         let result = server
@@ -2004,62 +2165,95 @@ async fn do_connect(
             })
             .await;
         match result {
-            Ok(()) => tracing::info!("SOCKS5 入站已停止"),
-            Err(e) => tracing::error!("SOCKS5 入站异常退出: {e}"),
+            Ok(()) => tracing::info!("SOCKS5 服务已停止"),
+            Err(e) => tracing::error!("SOCKS5 服务异常退出: {e}"),
         }
     });
+    let mixed_listener = TcpListener::bind(("127.0.0.1", listen_port))
+        .await
+        .map_err(|e| {
+            let message = format!("启动本地混合入站失败（127.0.0.1:{listen_port}）: {e}");
+            tracing::error!("{message}");
+            message
+        })?;
+    let addr = mixed_listener.local_addr().map_err(|e| e.to_string())?;
+    let mixed_server =
+        http_inbound::MixedServer::new(mixed_listener, http_outbound.clone(), socks_internal);
+    let (mtx, mrx) = oneshot::channel::<()>();
+    let mixed_task = tokio::spawn(async move {
+        mixed_server
+            .run_with_shutdown(async move {
+                let _ = mrx.await;
+            })
+            .await;
+        tracing::info!("本地混合入站已停止");
+    });
     let (http_shutdown, http_task, http_addr) = if http_port != 0 {
-        match HttpProxyServer::bind(("127.0.0.1", http_port), http_outbound).await {
-            Ok(http_server) => {
-                let http_local = http_server.local_addr().map_err(|e| e.to_string())?;
+        match TcpListener::bind(("127.0.0.1", http_port)).await {
+            Ok(listener) => {
+                let http_local = listener.local_addr().map_err(|e| e.to_string())?;
+                let second = http_inbound::MixedServer::new(listener, http_outbound, socks_internal);
                 let (htx, hrx) = oneshot::channel::<()>();
                 let htask = tokio::spawn(async move {
-                    http_server
+                    second
                         .run_with_shutdown(async move {
                             let _ = hrx.await;
                         })
                         .await;
-                    tracing::info!("HTTP 代理入站已停止");
+                    tracing::info!("第二个本地入站已停止");
                 });
                 (Some(htx), Some(htask), Some(format!("http://{http_local}")))
             }
             Err(e) => {
-                tracing::warn!("启动 HTTP 代理入站失败（127.0.0.1:{http_port}）: {e}");
+                tracing::warn!("启动第二个本地入站失败（127.0.0.1:{http_port}）: {e}");
                 (None, None, None)
             }
         }
     } else {
         (None, None, None)
     };
-    let addr_text = format!("socks5://{addr}");
+    let addr_text = format!("mixed://{addr}");
     tracing::info!(
-        "已连接节点「{}」({} {}:{}, TLS={}, 认证={}), 本地 SOCKS5 入站监听 {}",
+        "已连接节点「{}」({} {}:{}, TLS={}, 认证={}), 本地混合入站监听 127.0.0.1:{}（SOCKS5 + HTTP）",
         node.name,
         node.protocol.to_uppercase(),
         node.server,
         node.port,
         node.tls,
         if auth_enabled { "开" } else { "关" },
-        addr_text
+        addr.port()
     );
     if let Some(http_text) = &http_addr {
-        tracing::info!("本地 HTTP 代理入站监听 {http_text}");
+        tracing::info!("第二个本地入站监听 {http_text}（SOCKS5 + HTTP）");
     }
-    if use_system_proxy && cfg!(target_os = "windows") {
-        let http_host_port = http_addr
-            .as_deref()
-            .map(|s| s.strip_prefix("http://").unwrap_or(s));
-        match sysproxy::enable(&addr.to_string(), http_host_port) {
-            Ok(()) => {
-                state.system_proxy_active.store(true, Ordering::SeqCst);
-                tracing::info!("已设置 Windows 系统代理（socks={addr}{}）", http_host_port.map(|h| format!(", http/https={h}")).unwrap_or_default());
+    if cfg!(target_os = "windows") {
+        match sys_proxy_mode.as_str() {
+            "set" => {
+                let http_host_port = http_addr
+                    .as_deref()
+                    .map(|s| s.strip_prefix("http://").unwrap_or(s));
+                match sysproxy::enable(&addr.to_string(), http_host_port) {
+                    Ok(()) => {
+                        state.system_proxy_active.store(true, Ordering::SeqCst);
+                        tracing::info!(
+                            "已设置 Windows 系统代理（socks={addr}{}）",
+                            http_host_port
+                                .map(|h| format!(", http/https={h}"))
+                                .unwrap_or_default()
+                        );
+                    }
+                    Err(e) => tracing::warn!("设置系统代理失败: {e}"),
+                }
             }
-            Err(e) => tracing::warn!("设置系统代理失败: {e}"),
+            "clear" => clear_system_proxy(state),
+            _ => {}
         }
     }
     *state.conn.lock().await = Some(ActiveConn {
-        shutdown: Some(tx),
-        task,
+        shutdown: Some(mtx),
+        task: mixed_task,
+        socks_shutdown: Some(tx),
+        socks_task: task,
         http_shutdown,
         http_task,
         addr: addr_text,
@@ -2096,35 +2290,6 @@ fn import_links(
     } else {
         tracing::warn!("{}", result.message);
     }
-    Ok(result)
-}
-
-#[tauri::command]
-async fn import_subscription(
-    state: State<'_, AppState>,
-    url: String,
-) -> Result<ImportResult, String> {
-    let url = url.trim().to_string();
-    if !url.starts_with("http://") && !url.starts_with("https://") {
-        return Err("订阅地址需以 http:// 或 https:// 开头".to_string());
-    }
-    tracing::info!("正在获取订阅: {url}");
-    let fetch_url = url.clone();
-    let body = tokio::task::spawn_blocking(move || fetch_subscription(&fetch_url))
-        .await
-        .map_err(|e| format!("订阅任务失败: {e}"))??;
-    let (nodes, errors) = parse_import_text(&body, Some(url.clone()));
-    if nodes.is_empty() {
-        let detail = errors
-            .first()
-            .map(|e| format!("（{e}）"))
-            .unwrap_or_default();
-        let message = format!("订阅内容中没有解析到可用节点{detail}");
-        tracing::warn!("{message}");
-        return Err(message);
-    }
-    let result = apply_import(&state, nodes, errors);
-    tracing::info!("{}", result.message);
     Ok(result)
 }
 
@@ -2175,7 +2340,7 @@ fn read_system_clipboard() -> Result<String, String> {
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
-        Err("移动端暂不支持读取系统剪贴板，请在「手动添加」中粘贴链接".to_string())
+        Err("移动端暂不支持读取系统剪贴板，请在「添加」中粘贴链接".to_string())
     }
 }
 
@@ -2185,7 +2350,7 @@ fn import_clipboard(state: State<'_, AppState>) -> Result<ImportResult, String> 
     if text.trim().is_empty() {
         return Err("剪贴板为空".to_string());
     }
-    let (nodes, errors) = parse_import_text(&text, Some("clipboard".to_string()));
+    let (nodes, errors) = parse_import_text(&text, None);
     let result = apply_import(&state, nodes, errors);
     if result.added > 0 {
         tracing::info!("从剪贴板导入：{}", result.message);
@@ -2195,21 +2360,51 @@ fn import_clipboard(state: State<'_, AppState>) -> Result<ImportResult, String> 
     Ok(result)
 }
 
-#[tauri::command]
-async fn update_subscription(
-    state: State<'_, AppState>,
-    url: String,
-) -> Result<ImportResult, String> {
-    let url = url.trim().to_string();
+fn filter_alias(nodes: Vec<Node>, pattern: &str) -> Result<Vec<Node>, String> {
+    let pattern = pattern.trim();
+    if pattern.is_empty() {
+        return Ok(nodes);
+    }
+    let re = regex::Regex::new(pattern).map_err(|e| format!("别名正则过滤无效: {e}"))?;
+    Ok(nodes.into_iter().filter(|n| re.is_match(&n.name)).collect())
+}
+
+async fn fetch_sub_nodes(sub: &Subscription) -> Result<(Vec<Node>, Vec<String>), String> {
+    let url = sub.url.trim().to_string();
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err("订阅地址需以 http:// 或 https:// 开头".to_string());
     }
-    tracing::info!("正在更新订阅: {url}");
+    let ua = if sub.user_agent.trim().is_empty() {
+        None
+    } else {
+        Some(sub.user_agent.trim().to_string())
+    };
     let fetch_url = url.clone();
-    let body = tokio::task::spawn_blocking(move || fetch_subscription(&fetch_url))
-        .await
-        .map_err(|e| format!("订阅任务失败: {e}"))??;
-    let (nodes, errors) = parse_import_text(&body, Some(url.clone()));
+    let body = tokio::task::spawn_blocking(move || {
+        fetch_subscription_with_ua(&fetch_url, ua.as_deref())
+    })
+    .await
+    .map_err(|e| format!("订阅任务失败: {e}"))??;
+    let (nodes, errors) = parse_import_text(&body, Some(sub.id.clone()));
+    let nodes = filter_alias(nodes, &sub.alias_filter)?;
+    Ok((nodes, errors))
+}
+
+async fn update_subscription_inner(
+    state: &AppState,
+    id: &str,
+) -> Result<ImportResult, String> {
+    let sub = {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        store
+            .subscriptions
+            .iter()
+            .find(|s| s.id == id)
+            .cloned()
+            .ok_or_else(|| "订阅分组不存在".to_string())?
+    };
+    tracing::info!("正在更新订阅「{}」: {}", sub.remarks, sub.url);
+    let (nodes, errors) = fetch_sub_nodes(&sub).await?;
     if nodes.is_empty() {
         let detail = errors
             .first()
@@ -2225,18 +2420,16 @@ async fn update_subscription(
         let stale: Vec<String> = store
             .nodes
             .iter()
-            .filter(|n| {
-                n.source.as_deref() == Some(url.as_str()) && !new_links.contains(&n.link)
-            })
+            .filter(|n| n.source.as_deref() == Some(id) && !new_links.contains(&n.link))
             .map(|n| n.id.clone())
             .collect();
         store
             .nodes
-            .retain(|n| !(n.source.as_deref() == Some(url.as_str()) && !new_links.contains(&n.link)));
+            .retain(|n| !(n.source.as_deref() == Some(id) && !new_links.contains(&n.link)));
         if store
             .selected_id
             .as_ref()
-            .map(|id| stale.contains(id))
+            .map(|sid| stale.contains(sid))
             .unwrap_or(false)
         {
             store.selected_id = store
@@ -2257,44 +2450,182 @@ async fn update_subscription(
                 .unwrap_or(false)
         };
         if active_removed {
-            stop_conn(&state).await;
+            stop_conn(state).await;
             tracing::info!("已断开连接（活动节点已从订阅移除）");
         }
         let mut latency = state.latency.lock().unwrap_or_else(|e| e.into_inner());
-        for id in &removed_ids {
-            latency.remove(id);
+        for rid in &removed_ids {
+            latency.remove(rid);
         }
     }
     let removed = removed_ids.len();
-    let mut result = apply_import(&state, nodes, errors);
+    let mut result = apply_import(state, nodes, errors);
     let suffix = if removed > 0 {
         format!("，移除 {removed} 个失效节点")
     } else {
         String::new()
     };
-    result.message = format!("订阅已更新：{}{suffix}", result.message);
+    result.message = format!("订阅「{}」已更新：{}{suffix}", sub.remarks, result.message);
     tracing::info!("{}", result.message);
     Ok(result)
 }
 
 #[tauri::command]
-async fn remove_subscription(
+async fn add_subscription(
     state: State<'_, AppState>,
+    remarks: String,
     url: String,
 ) -> Result<Snapshot, String> {
-    let removed_ids: Vec<String> = {
+    let url = url.trim().to_string();
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err("订阅地址需以 http:// 或 https:// 开头".to_string());
+    }
+    let mut remarks = remarks.trim().to_string();
+    if remarks.is_empty() {
+        let index = {
+            let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+            store.subscriptions.len() + 1
+        };
+        remarks = subscription_default_name(&url, index);
+    }
+    let id = format!("sub-{}", &hash_id(&format!("{url}-{}", now_ms()))[..12]);
+    let sub = Subscription {
+        id: id.clone(),
+        remarks: remarks.clone(),
+        url,
+        enabled: true,
+        auto_update_interval: 0,
+        alias_filter: String::new(),
+        user_agent: String::new(),
+        pre_resolve: false,
+        headers: String::new(),
+        memo: String::new(),
+        sub_type: String::new(),
+    };
+    {
         let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        store.subscriptions.push(sub);
+    }
+    state.save();
+    tracing::info!("已添加订阅分组「{remarks}」");
+    match update_subscription_inner(&state, &id).await {
+        Ok(result) => {
+            tracing::info!("{}", result.message);
+            Ok(build_snapshot(&state).await)
+        }
+        Err(e) => Err(format!("订阅分组已添加，但首次获取失败: {e}")),
+    }
+}
+
+#[tauri::command]
+async fn edit_subscription(
+    state: State<'_, AppState>,
+    sub: Subscription,
+) -> Result<Snapshot, String> {
+    let url = sub.url.trim().to_string();
+    if !url.is_empty() && !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err("订阅地址需以 http:// 或 https:// 开头".to_string());
+    }
+    if !sub.alias_filter.trim().is_empty() {
+        regex::Regex::new(sub.alias_filter.trim())
+            .map_err(|e| format!("别名正则过滤无效: {e}"))?;
+    }
+    let remarks = {
+        let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        let target = store
+            .subscriptions
+            .iter_mut()
+            .find(|s| s.id == sub.id)
+            .ok_or_else(|| "订阅分组不存在".to_string())?;
+        target.remarks = if sub.remarks.trim().is_empty() {
+            subscription_default_name(&url, 1)
+        } else {
+            sub.remarks.trim().to_string()
+        };
+        target.url = url;
+        target.enabled = sub.enabled;
+        target.auto_update_interval = sub.auto_update_interval;
+        target.alias_filter = sub.alias_filter.trim().to_string();
+        target.user_agent = sub.user_agent.trim().to_string();
+        target.pre_resolve = sub.pre_resolve;
+        target.headers = sub.headers.trim().to_string();
+        target.memo = sub.memo.trim().to_string();
+        target.sub_type = sub.sub_type.trim().to_string();
+        target.remarks.clone()
+    };
+    state.save();
+    tracing::info!("已修改订阅分组「{remarks}」");
+    Ok(build_snapshot(&state).await)
+}
+
+#[tauri::command]
+async fn update_subscription(state: State<'_, AppState>, id: String) -> Result<Snapshot, String> {
+    match update_subscription_inner(&state, &id).await {
+        Ok(result) => {
+            tracing::info!("{}", result.message);
+            Ok(build_snapshot(&state).await)
+        }
+        Err(e) => {
+            tracing::warn!("更新订阅失败: {e}");
+            Err(e)
+        }
+    }
+}
+
+#[tauri::command]
+async fn update_all_subscriptions(state: State<'_, AppState>) -> Result<String, String> {
+    let ids: Vec<String> = {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        store
+            .subscriptions
+            .iter()
+            .filter(|s| s.enabled && !s.url.trim().is_empty())
+            .map(|s| s.id.clone())
+            .collect()
+    };
+    if ids.is_empty() {
+        return Err("没有启用的订阅分组".to_string());
+    }
+    let mut added = 0usize;
+    let mut failed = Vec::new();
+    for id in &ids {
+        match update_subscription_inner(&state, id).await {
+            Ok(result) => added += result.added,
+            Err(e) => failed.push(e),
+        }
+    }
+    let mut message = format!("已更新 {} 个订阅分组，新增 {added} 个节点", ids.len() - failed.len());
+    if !failed.is_empty() {
+        message.push_str(&format!("，失败 {} 个：{}", failed.len(), failed.join("；")));
+    }
+    tracing::info!("{message}");
+    Ok(message)
+}
+
+#[tauri::command]
+async fn remove_subscription(state: State<'_, AppState>, id: String) -> Result<Snapshot, String> {
+    let (removed_ids, remarks) = {
+        let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        let remarks = store
+            .subscriptions
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.remarks.clone())
+            .unwrap_or_else(|| id.clone());
+        store.subscriptions.retain(|s| s.id != id);
         let ids: Vec<String> = store
             .nodes
             .iter()
-            .filter(|n| n.source.as_deref() == Some(url.as_str()))
+            .filter(|n| n.source.as_deref() == Some(id.as_str()))
             .map(|n| n.id.clone())
             .collect();
-        store.nodes.retain(|n| n.source.as_deref() != Some(url.as_str()));
+        store
+            .nodes
+            .retain(|n| n.source.as_deref() != Some(id.as_str()));
         if store
             .selected_id
             .as_ref()
-            .map(|id| ids.contains(id))
+            .map(|sid| ids.contains(sid))
             .unwrap_or(false)
         {
             store.selected_id = store
@@ -2304,7 +2635,7 @@ async fn remove_subscription(
                 .or_else(|| store.nodes.first())
                 .map(|n| n.id.clone());
         }
-        ids
+        (ids, remarks)
     };
     let active_removed = {
         let guard = state.conn.lock().await;
@@ -2319,12 +2650,757 @@ async fn remove_subscription(
     }
     {
         let mut latency = state.latency.lock().unwrap_or_else(|e| e.into_inner());
-        for id in &removed_ids {
-            latency.remove(id);
+        for rid in &removed_ids {
+            latency.remove(rid);
         }
     }
     state.save();
-    tracing::info!("已删除订阅分组 {url}（{} 个节点）", removed_ids.len());
+    tracing::info!("已删除订阅分组「{remarks}」（{} 个节点）", removed_ids.len());
+    Ok(build_snapshot(&state).await)
+}
+
+fn is_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn is_insecure_node(node: &Node) -> bool {
+    if !matches!(node.protocol.as_str(), "vless" | "trojan") || node.tls {
+        return false;
+    }
+    let host = node.server.trim().trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() {
+        return false;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return !is_private_ip(ip);
+    }
+    let domain = host.trim_end_matches('.').to_ascii_lowercase();
+    const PRIVATE_DOMAINS: [&str; 9] = [
+        "lan",
+        "localdomain",
+        "example",
+        "invalid",
+        "localhost",
+        "test",
+        "local",
+        "home.arpa",
+        "internal",
+    ];
+    if !domain.contains('.') {
+        return false;
+    }
+    !PRIVATE_DOMAINS
+        .iter()
+        .any(|suffix| domain == *suffix || domain.ends_with(&format!(".{suffix}")))
+}
+
+#[tauri::command]
+async fn update_node(
+    state: State<'_, AppState>,
+    id: String,
+    link: String,
+    source: Option<String>,
+) -> Result<Snapshot, String> {
+    let link = link.trim().to_string();
+    if link.is_empty() {
+        return Err("分享链接不能为空".to_string());
+    }
+    let parsed = node_from_link(&link, source.clone());
+    let name = {
+        let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sub) = &source {
+            if !store.subscriptions.iter().any(|s| &s.id == sub) {
+                return Err("订阅分组不存在".to_string());
+            }
+        }
+        if store
+            .nodes
+            .iter()
+            .any(|n| n.id != id && n.link == link)
+        {
+            return Err("已存在相同配置的节点".to_string());
+        }
+        let pos = store
+            .nodes
+            .iter()
+            .position(|n| n.id == id)
+            .ok_or_else(|| "节点不存在".to_string())?;
+        let old = store.nodes[pos].clone();
+        let mut updated = parsed;
+        updated.id = old.id;
+        updated.name = if updated.name.trim().is_empty() {
+            old.name
+        } else {
+            updated.name
+        };
+        updated.source = source;
+        let name = updated.name.clone();
+        store.nodes[pos] = updated;
+        name
+    };
+    state.save();
+    tracing::info!("已更新节点「{name}」");
+    Ok(build_snapshot(&state).await)
+}
+
+#[tauri::command]
+async fn clone_node(state: State<'_, AppState>, id: String) -> Result<Snapshot, String> {
+    let name = {
+        let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        let pos = store
+            .nodes
+            .iter()
+            .position(|n| n.id == id)
+            .ok_or_else(|| "节点不存在".to_string())?;
+        let mut copy = store.nodes[pos].clone();
+        let seed = format!("{}-{}-{}", copy.link, now_ms(), store.nodes.len());
+        copy.id = hash_id(&seed);
+        copy.name = format!("{} 副本", copy.name);
+        let name = copy.name.clone();
+        store.nodes.insert(pos + 1, copy);
+        name
+    };
+    state.save();
+    tracing::info!("已克隆节点「{name}」");
+    Ok(build_snapshot(&state).await)
+}
+
+#[tauri::command]
+async fn move_node(
+    state: State<'_, AppState>,
+    id: String,
+    to: String,
+) -> Result<Snapshot, String> {
+    {
+        let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        let pos = store
+            .nodes
+            .iter()
+            .position(|n| n.id == id)
+            .ok_or_else(|| "节点不存在".to_string())?;
+        let source = store.nodes[pos].source.clone();
+        let same: Vec<usize> = store
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.source == source)
+            .map(|(i, _)| i)
+            .collect();
+        let idx_in = same
+            .iter()
+            .position(|&i| i == pos)
+            .ok_or_else(|| "节点不存在".to_string())?;
+        let target_in = match to.as_str() {
+            "top" => 0,
+            "up" => idx_in.saturating_sub(1),
+            "down" => (idx_in + 1).min(same.len().saturating_sub(1)),
+            "bottom" => same.len().saturating_sub(1),
+            _ => return Err("未知的移动方向".to_string()),
+        };
+        if target_in != idx_in {
+            let target_orig = same[target_in];
+            let node = store.nodes.remove(pos);
+            let insert_at = target_orig.min(store.nodes.len());
+            store.nodes.insert(insert_at, node);
+        }
+    }
+    state.save();
+    Ok(build_snapshot(&state).await)
+}
+
+#[tauri::command]
+async fn move_node_to_sub(
+    state: State<'_, AppState>,
+    id: String,
+    sub_id: Option<String>,
+) -> Result<Snapshot, String> {
+    {
+        let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sub) = &sub_id {
+            if !store.subscriptions.iter().any(|s| &s.id == sub) {
+                return Err("订阅分组不存在".to_string());
+            }
+        }
+        let node = store
+            .nodes
+            .iter_mut()
+            .find(|n| n.id == id)
+            .ok_or_else(|| "节点不存在".to_string())?;
+        node.source = sub_id;
+    }
+    state.save();
+    Ok(build_snapshot(&state).await)
+}
+
+#[tauri::command]
+async fn remove_duplicate_nodes(state: State<'_, AppState>) -> Result<Snapshot, String> {
+    let removed = {
+        let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seen: HashSet<String> = HashSet::new();
+        let before = store.nodes.len();
+        store.nodes.retain(|n| seen.insert(n.link.clone()));
+        let removed = before - store.nodes.len();
+        if let Some(sel) = &store.selected_id {
+            if !store.nodes.iter().any(|n| &n.id == sel) {
+                store.selected_id = store
+                    .nodes
+                    .iter()
+                    .find(|n| n.supported)
+                    .or_else(|| store.nodes.first())
+                    .map(|n| n.id.clone());
+            }
+        }
+        removed
+    };
+    state.save();
+    tracing::info!("已移除 {removed} 个重复节点");
+    Ok(build_snapshot(&state).await)
+}
+
+#[tauri::command]
+async fn remove_insecure_nodes(state: State<'_, AppState>) -> Result<Snapshot, String> {
+    let (removed_ids, removed) = {
+        let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        let ids: Vec<String> = store
+            .nodes
+            .iter()
+            .filter(|n| is_insecure_node(n))
+            .map(|n| n.id.clone())
+            .collect();
+        store.nodes.retain(|n| !ids.contains(&n.id));
+        if let Some(sel) = &store.selected_id {
+            if ids.contains(sel) {
+                store.selected_id = store
+                    .nodes
+                    .iter()
+                    .find(|n| n.supported)
+                    .or_else(|| store.nodes.first())
+                    .map(|n| n.id.clone());
+            }
+        }
+        let count = ids.len();
+        (ids, count)
+    };
+    if !removed_ids.is_empty() {
+        let active_removed = {
+            let guard = state.conn.lock().await;
+            guard
+                .as_ref()
+                .map(|active| removed_ids.contains(&active.node_id))
+                .unwrap_or(false)
+        };
+        if active_removed {
+            stop_conn(&state).await;
+            tracing::info!("已断开连接（活动节点被移除）");
+        }
+        let mut latency = state.latency.lock().unwrap_or_else(|e| e.into_inner());
+        for rid in &removed_ids {
+            latency.remove(rid);
+        }
+        state.save();
+    }
+    tracing::info!("已移除 {removed} 个不安全的配置");
+    Ok(build_snapshot(&state).await)
+}
+
+#[tauri::command]
+async fn remove_invalid_nodes(state: State<'_, AppState>) -> Result<Snapshot, String> {
+    let (removed_ids, removed) = {
+        let latency = state.latency.lock().unwrap_or_else(|e| e.into_inner());
+        let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        let ids: Vec<String> = store
+            .nodes
+            .iter()
+            .filter(|n| {
+                latency
+                    .get(&n.id)
+                    .map(|r| !r.ok || r.ms.unwrap_or(0) == 0)
+                    .unwrap_or(false)
+            })
+            .map(|n| n.id.clone())
+            .collect();
+        store.nodes.retain(|n| !ids.contains(&n.id));
+        if let Some(sel) = &store.selected_id {
+            if ids.contains(sel) {
+                store.selected_id = store
+                    .nodes
+                    .iter()
+                    .find(|n| n.supported)
+                    .or_else(|| store.nodes.first())
+                    .map(|n| n.id.clone());
+            }
+        }
+        let count = ids.len();
+        (ids, count)
+    };
+    if !removed_ids.is_empty() {
+        let active_removed = {
+            let guard = state.conn.lock().await;
+            guard
+                .as_ref()
+                .map(|active| removed_ids.contains(&active.node_id))
+                .unwrap_or(false)
+        };
+        if active_removed {
+            stop_conn(&state).await;
+            tracing::info!("已断开连接（活动节点被移除）");
+        }
+        let mut latency = state.latency.lock().unwrap_or_else(|e| e.into_inner());
+        for rid in &removed_ids {
+            latency.remove(rid);
+        }
+        state.save();
+    }
+    tracing::info!("已按测试结果移除 {removed} 个无效节点");
+    Ok(build_snapshot(&state).await)
+}
+
+#[tauri::command]
+async fn sort_nodes_by_delay(state: State<'_, AppState>) -> Result<Snapshot, String> {
+    {
+        let latency = state.latency.lock().unwrap_or_else(|e| e.into_inner());
+        let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        store.nodes.sort_by_key(|n| match latency.get(&n.id) {
+            Some(r) if r.ok => (0u8, r.ms.unwrap_or(u64::MAX)),
+            Some(_) => (2u8, 0u64),
+            None => (1u8, 0u64),
+        });
+    }
+    state.save();
+    tracing::info!("已按测试结果排序节点");
+    Ok(build_snapshot(&state).await)
+}
+
+async fn tcping_node(node: &Node, timeout: Duration) -> Result<u64, String> {
+    let started = Instant::now();
+    let addrs: Vec<std::net::SocketAddr> =
+        tokio::net::lookup_host((node.server.as_str(), node.port))
+            .await
+            .map_err(|e| format!("解析地址失败: {e}"))?
+            .collect();
+    if addrs.is_empty() {
+        return Err("无法解析服务器地址".to_string());
+    }
+    let mut last_err = "连接失败".to_string();
+    for addr in addrs {
+        match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
+            Ok(Ok(_)) => return Ok(started.elapsed().as_millis() as u64),
+            Ok(Err(e)) => last_err = e.to_string(),
+            Err(_) => last_err = "超时".to_string(),
+        }
+    }
+    Err(last_err)
+}
+
+#[tauri::command]
+async fn test_tcping(
+    state: State<'_, AppState>,
+    ids: Option<Vec<String>>,
+) -> Result<usize, String> {
+    let (candidates, timeout) = {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        let selected: Vec<Node> = match &ids {
+            Some(list) => store
+                .nodes
+                .iter()
+                .filter(|n| list.contains(&n.id))
+                .cloned()
+                .collect(),
+            None => store.nodes.clone(),
+        };
+        let timeout = Duration::from_secs(store.settings.test_timeout_secs.clamp(1, 60));
+        (selected, timeout)
+    };
+    let supported: Vec<Node> = candidates.into_iter().filter(|n| n.supported).collect();
+    if supported.is_empty() {
+        return Err("没有可测速的节点".to_string());
+    }
+    let semaphore = Arc::new(Semaphore::new(MAX_LATENCY_CONCURRENCY));
+    let mut started = 0usize;
+    for node in supported {
+        {
+            let mut testing = state.testing.lock().unwrap_or_else(|e| e.into_inner());
+            if !testing.insert(node.id.clone()) {
+                continue;
+            }
+        }
+        started += 1;
+        let latency = state.latency.clone();
+        let testing = state.testing.clone();
+        let semaphore = semaphore.clone();
+        tokio::spawn(async move {
+            let _permit = semaphore.acquire_owned().await.ok();
+            let result = tcping_node(&node, timeout).await;
+            let entry = match result {
+                Ok(ms) => {
+                    tracing::info!("节点「{}」Tcping {} ms", node.name, ms);
+                    LatencyResult {
+                        id: node.id.clone(),
+                        ok: true,
+                        ms: Some(ms),
+                        error: None,
+                        ts: now_ms(),
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("节点「{}」Tcping 失败: {}", node.name, e);
+                    LatencyResult {
+                        id: node.id.clone(),
+                        ok: false,
+                        ms: None,
+                        error: Some(e),
+                        ts: now_ms(),
+                    }
+                }
+            };
+            latency
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(node.id.clone(), entry);
+            testing
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&node.id);
+        });
+    }
+    if started > 0 {
+        tracing::info!("开始 Tcping 测试 {started} 个节点（超时 {}s）", timeout.as_secs());
+    }
+    Ok(started)
+}
+
+fn node_export_config(node: &Node) -> Result<serde_json::Value, String> {
+    let cfg = parse_share_link(&node.link).map_err(|e| format!("解析节点失败: {e}"))?;
+    let (protocol, settings) = match &cfg.protocol {
+        ProtocolConfig::Vless { uuid } => (
+            "vless",
+            serde_json::json!({
+                "vnext": [{
+                    "address": cfg.server,
+                    "port": cfg.port,
+                    "users": [{ "id": uuid, "encryption": "none", "flow": "" }]
+                }]
+            }),
+        ),
+        ProtocolConfig::Trojan { password } => (
+            "trojan",
+            serde_json::json!({
+                "servers": [{ "address": cfg.server, "port": cfg.port, "password": password }]
+            }),
+        ),
+        ProtocolConfig::Shadowsocks { password, method: _ } => (
+            "shadowsocks",
+            serde_json::json!({
+                "servers": [{
+                    "address": cfg.server,
+                    "port": cfg.port,
+                    "method": cipher_name(&cfg.protocol).unwrap_or_default(),
+                    "password": password
+                }]
+            }),
+        ),
+    };
+    let mut stream = serde_json::json!({
+        "network": transport_name(cfg.transport),
+        "security": if cfg.tls { "tls" } else { "none" }
+    });
+    if cfg.tls {
+        stream["tlsSettings"] = serde_json::json!({
+            "serverName": cfg.sni.clone().unwrap_or_else(|| cfg.server.clone()),
+            "allowInsecure": cfg.allow_insecure,
+            "alpn": cfg.alpn,
+        });
+    }
+    match cfg.transport {
+        TransportKind::Ws => {
+            stream["wsSettings"] = serde_json::json!({
+                "path": cfg.ws_path,
+                "headers": { "Host": cfg.ws_host.clone().unwrap_or_default() }
+            });
+        }
+        TransportKind::Grpc => {
+            stream["grpcSettings"] = serde_json::json!({
+                "serviceName": cfg.ws_path.trim_start_matches('/'),
+                "authority": cfg.ws_host.clone().unwrap_or_default()
+            });
+        }
+        TransportKind::Xhttp => {
+            stream["xhttpSettings"] = serde_json::json!({
+                "path": cfg.ws_path,
+                "host": cfg.ws_host.clone().unwrap_or_default()
+            });
+        }
+    }
+    Ok(serde_json::json!({
+        "log": { "loglevel": "warning" },
+        "inbounds": [{
+            "tag": "socks",
+            "listen": "127.0.0.1",
+            "port": 10808,
+            "protocol": "socks",
+            "settings": { "udp": true }
+        }],
+        "outbounds": [{
+            "tag": "proxy",
+            "protocol": protocol,
+            "settings": settings,
+            "streamSettings": stream
+        }]
+    }))
+}
+
+#[tauri::command]
+fn export_node_config(state: State<'_, AppState>, id: String) -> Result<String, String> {
+    let node = {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        store
+            .nodes
+            .iter()
+            .find(|n| n.id == id)
+            .cloned()
+            .ok_or_else(|| "节点不存在".to_string())?
+    };
+    let value = node_export_config(&node)?;
+    serde_json::to_string_pretty(&value).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn export_node_config_to_file(state: State<'_, AppState>, id: String) -> Result<String, String> {
+    let (node, data_dir) = {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        let node = store
+            .nodes
+            .iter()
+            .find(|n| n.id == id)
+            .cloned()
+            .ok_or_else(|| "节点不存在".to_string())?;
+        (node, state.data_dir.clone())
+    };
+    let value = node_export_config(&node)?;
+    let text = serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?;
+    let safe: String = node
+        .name
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    let dir = data_dir.join("exports");
+    fs::create_dir_all(&dir).map_err(|e| format!("创建导出目录失败: {e}"))?;
+    let path = dir.join(format!("{}.json", if safe.is_empty() { node.id.clone() } else { safe }));
+    fs::write(&path, text).map_err(|e| format!("写入配置文件失败: {e}"))?;
+    tracing::info!("已导出节点配置到 {}", path.display());
+    Ok(path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn export_links_base64(state: State<'_, AppState>, ids: Vec<String>) -> Result<String, String> {
+    let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+    let links: Vec<String> = store
+        .nodes
+        .iter()
+        .filter(|n| ids.contains(&n.id))
+        .map(|n| n.link.clone())
+        .collect();
+    if links.is_empty() {
+        return Err("请先选择节点".to_string());
+    }
+    Ok(STANDARD.encode(links.join("\n").as_bytes()))
+}
+
+#[tauri::command]
+async fn exit_app(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(state) = app.try_state::<AppState>() {
+        stop_conn(&state).await;
+        clear_system_proxy(&state);
+    }
+    app.exit(0);
+    Ok(())
+}
+
+#[tauri::command]
+fn qr_svg(text: String) -> Result<String, String> {
+    if text.trim().is_empty() {
+        return Err("内容为空".to_string());
+    }
+    let code = qrcode::QrCode::new(text.as_bytes()).map_err(|e| format!("生成二维码失败: {e}"))?;
+    Ok(code
+        .render::<qrcode::render::svg::Color>()
+        .min_dimensions(240, 240)
+        .dark_color(qrcode::render::svg::Color("#000000"))
+        .light_color(qrcode::render::svg::Color("#ffffff"))
+        .build())
+}
+
+#[tauri::command]
+fn check_update() -> Result<UpdateInfo, String> {
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(15))
+        .user_agent(&format!("v2rayN-Rust/{current}"))
+        .build();
+    let resp = agent
+        .get("https://api.github.com/repos/dzh996214/2rayn-rs/releases/latest")
+        .set("Accept", "application/vnd.github+json")
+        .call()
+        .map_err(|e| format!("检查更新失败: {e}"))?;
+    let text = resp
+        .into_string()
+        .map_err(|e| format!("读取更新信息失败: {e}"))?;
+    let value: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("解析更新信息失败: {e}"))?;
+    let tag = value
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim_start_matches('v')
+        .to_string();
+    let latest = if tag.is_empty() { current.clone() } else { tag };
+    let has_update = version_newer(&latest, &current);
+    Ok(UpdateInfo {
+        current,
+        latest,
+        has_update,
+        url: value
+            .get("html_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("https://github.com/dzh996214/2rayn-rs/releases")
+            .to_string(),
+        published_at: value
+            .get("published_at")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        notes: value
+            .get("body")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .chars()
+            .take(2000)
+            .collect(),
+    })
+}
+
+fn version_newer(latest: &str, current: &str) -> bool {
+    let parse = |v: &str| -> Vec<u64> {
+        v.split('.')
+            .map(|p| p.trim_matches(|c: char| !c.is_ascii_digit()).parse::<u64>().unwrap_or(0))
+            .collect()
+    };
+    let a = parse(latest);
+    let b = parse(current);
+    for i in 0..a.len().max(b.len()) {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        if x != y {
+            return x > y;
+        }
+    }
+    false
+}
+
+fn spawn_opener(target: &str) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", target])
+            .spawn()
+            .map_err(|e| format!("打开失败: {e}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(target)
+            .spawn()
+            .map_err(|e| format!("打开失败: {e}"))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android"), not(target_os = "ios")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map_err(|e| format!("打开失败: {e}"))?;
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = target;
+        return Err("移动端不支持打开文件管理器".to_string());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn open_data_dir(state: State<'_, AppState>) -> Result<String, String> {
+    let path = state.data_dir.to_string_lossy().to_string();
+    spawn_opener(&path)?;
+    Ok(path)
+}
+
+#[tauri::command]
+fn open_url(url: String) -> Result<(), String> {
+    let url = url.trim().to_string();
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err("仅支持打开 http/https 链接".to_string());
+    }
+    spawn_opener(&url)
+}
+
+#[tauri::command]
+async fn set_sys_proxy_mode(state: State<'_, AppState>, mode: String) -> Result<Snapshot, String> {
+    let mode = match mode.trim() {
+        "clear" => "clear",
+        "nothing" => "nothing",
+        "pac" => "pac",
+        "set" => "set",
+        other => return Err(format!("未知的系统代理模式: {other}")),
+    };
+    {
+        let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        store.settings.sys_proxy_mode = mode.to_string();
+        store.settings.system_proxy = mode == "set";
+    }
+    state.save();
+    tracing::info!("系统代理设置改变 - {mode}");
+    if cfg!(target_os = "windows") {
+        match mode {
+            "set" => {
+                let conn = state.conn.lock().await;
+                if let Some(active) = conn.as_ref() {
+                    let socks = active.addr.trim_start_matches("mixed://").trim_start_matches("socks5://");
+                    let http = active
+                        .http_addr
+                        .as_deref()
+                        .map(|s| s.trim_start_matches("http://").to_string())
+                        .or_else(|| Some(socks.to_string()));
+                    match sysproxy::enable(socks, http.as_deref()) {
+                        Ok(()) => {
+                            state.system_proxy_active.store(true, Ordering::SeqCst);
+                            tracing::info!("已设置 Windows 系统代理（socks={socks}）");
+                        }
+                        Err(e) => tracing::warn!("设置系统代理失败: {e}"),
+                    }
+                }
+            }
+            "clear" => clear_system_proxy(&state),
+            "pac" => tracing::warn!("当前版本暂不支持 Pac 模式"),
+            _ => {}
+        }
+    } else if mode == "pac" {
+        tracing::warn!("当前版本暂不支持 Pac 模式");
+    }
     Ok(build_snapshot(&state).await)
 }
 
@@ -2484,6 +3560,19 @@ async fn update_settings(
         ROUTING_MODE_GLOBAL => ROUTING_MODE_GLOBAL.to_string(),
         "" | ROUTING_MODE_BYPASS => ROUTING_MODE_BYPASS.to_string(),
         other => return Err(format!("未知的路由模式: {other}（支持 bypass / blacklist / global）")),
+    };
+    settings.sys_proxy_mode = match settings.sys_proxy_mode.trim() {
+        "clear" => "clear".to_string(),
+        "nothing" => "nothing".to_string(),
+        "pac" => "pac".to_string(),
+        "" | "set" => "set".to_string(),
+        other => return Err(format!("未知的系统代理模式: {other}")),
+    };
+    settings.system_proxy = settings.sys_proxy_mode == "set";
+    settings.main_layout = match settings.main_layout.trim() {
+        "vertical" => "vertical".to_string(),
+        "tab" => "tab".to_string(),
+        _ => "horizontal".to_string(),
     };
     {
         let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
@@ -2952,6 +4041,12 @@ pub fn run() {
             app.manage(state);
             #[cfg(desktop)]
             {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.set_title(&format!(
+                        "v2rayN - V{} - X64",
+                        env!("CARGO_PKG_VERSION")
+                    ));
+                }
                 if let Err(e) = setup_tray(app) {
                     tracing::warn!("初始化系统托盘失败: {e}");
                 }
@@ -2975,7 +4070,6 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_snapshot,
             import_links,
-            import_subscription,
             import_clipboard,
             update_subscription,
             remove_subscription,
@@ -2994,7 +4088,28 @@ pub fn run() {
             set_node_preferred_ip,
             test_doh,
             update_rulesets,
-            preview_routing_rules
+            preview_routing_rules,
+            add_subscription,
+            edit_subscription,
+            update_all_subscriptions,
+            update_node,
+            clone_node,
+            move_node,
+            move_node_to_sub,
+            remove_duplicate_nodes,
+            remove_insecure_nodes,
+            remove_invalid_nodes,
+            sort_nodes_by_delay,
+            test_tcping,
+            export_node_config,
+            export_node_config_to_file,
+            export_links_base64,
+            qr_svg,
+            exit_app,
+            check_update,
+            open_data_dir,
+            open_url,
+            set_sys_proxy_mode
         ])
         .build(tauri::generate_context!())
         .expect("error while building v2rayN Rust application");

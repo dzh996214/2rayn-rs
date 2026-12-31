@@ -1,0 +1,152 @@
+import { useMemo } from "react";
+import { api, errorText, nodeSummary, Snapshot } from "./api";
+import { Combo, ComboOption, Switch } from "./ui";
+import { ROUTING_PRESET_BLACKLIST, ROUTING_PRESET_BYPASS } from "./presets";
+
+export function StatusBar({
+  snap,
+  refresh,
+  toast,
+}: {
+  snap: Snapshot;
+  refresh: () => Promise<void>;
+  toast: (kind: "ok" | "err" | "info", text: string) => void;
+}) {
+  const s = snap.settings;
+  const isWindows = snap.platform === "windows";
+  const canTun = ["windows", "android", "linux"].includes(snap.platform);
+
+  const inboundLine = useMemo(() => {
+    const ports = [s.listen_port, ...(s.http_port ? [s.http_port] : [])].join(",");
+    return `本地:[mixed:${ports}]`;
+  }, [s.listen_port, s.http_port]);
+
+  const sysProxyOptions: ComboOption[] = [
+    { value: "clear", label: "清除系统代理" },
+    { value: "set", label: "自动配置系统代理" },
+    { value: "nothing", label: "不改变系统代理" },
+    ...(isWindows ? [{ value: "pac", label: "Pac 模式" }] : []),
+  ];
+
+  const routingOptions: ComboOption[] = snap.routing_items.map((r) => ({
+    value: r.id,
+    label: r.remarks,
+  }));
+
+  const selectedNode = snap.nodes.find((n) => n.id === snap.selected_id) ?? null;
+  const runningDisplay = selectedNode ? nodeSummary(selectedNode) : "配置项无效，请检查或重新选择";
+
+  const latency = selectedNode ? snap.latency[selectedNode.id] : undefined;
+  const testingSelected = selectedNode ? snap.testing.includes(selectedNode.id) : false;
+  let runningInfo = "";
+  if (testingSelected) runningInfo = "测试中...";
+  else if (latency && selectedNode) {
+    runningInfo = latency.ok
+      ? `当前延迟: ${latency.ms ?? 0} ms，${selectedNode.server}`
+      : `测试失败: ${latency.error ?? ""}`;
+  }
+
+  const changeSysProxy = async (mode: string) => {
+    try {
+      await api.setSysProxyMode(mode);
+      await refresh();
+    } catch (e) {
+      toast("err", errorText(e));
+      await refresh();
+    }
+  };
+
+  const changeRouting = async (mode: string) => {
+    if (mode === s.routing_mode) return;
+    let rules = s.routing_rules.trim();
+    if (mode === "blacklist") {
+      if (!rules || rules === ROUTING_PRESET_BYPASS.trim()) rules = ROUTING_PRESET_BLACKLIST;
+    } else if (mode === "bypass") {
+      if (!rules || rules === ROUTING_PRESET_BLACKLIST.trim()) rules = ROUTING_PRESET_BYPASS;
+    }
+    try {
+      await api.updateSettings({ ...s, routing_mode: mode, routing_rules: rules });
+      if (snap.connected) {
+        await api.connect(snap.selected_id ?? undefined);
+      }
+      await refresh();
+    } catch (e) {
+      toast("err", errorText(e));
+      await refresh();
+    }
+  };
+
+  const toggleTun = async (v: boolean) => {
+    if (v && !canTun) {
+      toast("info", "当前平台不支持 TUN 模式");
+      return;
+    }
+    try {
+      await api.updateSettings({ ...s, tun_enabled: v });
+      if (snap.connected) {
+        await api.connect(snap.selected_id ?? undefined);
+      }
+      await refresh();
+    } catch (e) {
+      toast("err", errorText(e));
+      await refresh();
+    }
+  };
+
+  const testAvailability = async () => {
+    if (!selectedNode) return;
+    try {
+      await api.testNodes([selectedNode.id]);
+      await refresh();
+    } catch (e) {
+      toast("err", errorText(e));
+    }
+  };
+
+  return (
+    <div className="statusbar">
+      <div className="sb-group">
+        <div className="sb-line">{inboundLine}</div>
+        <div className="sb-line">局域网:none</div>
+      </div>
+      <div className="sb-inline">
+        <span className="label">启用 Tun</span>
+        <Switch
+          checked={s.tun_enabled}
+          onChange={(v) => void toggleTun(v)}
+          disabled={!canTun}
+          title={canTun ? "启用 Tun" : "当前平台不支持 TUN"}
+        />
+      </div>
+      <div className="sb-inline">
+        <Combo
+          width={160}
+          value={s.sys_proxy_mode}
+          options={sysProxyOptions}
+          onChange={(v) => void changeSysProxy(v)}
+          disabled={!isWindows}
+          title={isWindows ? "系统代理" : "系统代理（仅 Windows 自动配置）"}
+        />
+        <Combo
+          width={160}
+          value={s.routing_mode}
+          options={routingOptions}
+          onChange={(v) => void changeRouting(v)}
+          title="路由"
+        />
+      </div>
+      <div className="sb-group grow">
+        <div className="sb-line clickable" onClick={() => void testAvailability()} title={runningDisplay}>
+          {runningDisplay}
+        </div>
+        <div className="sb-line" title={runningInfo}>
+          {runningInfo}
+        </div>
+      </div>
+      <div className="sb-speed">
+        <div className="sb-line">proxy : 0B/s↑ | 0B/s↓</div>
+        <div className="sb-line">direct : 0B/s↑ | 0B/s↓</div>
+      </div>
+    </div>
+  );
+}
