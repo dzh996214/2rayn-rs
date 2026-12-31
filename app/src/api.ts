@@ -25,6 +25,20 @@ export interface LogEntry {
 
 export interface Settings {
   listen_port: number;
+  socks_username: string;
+  socks_password: string;
+  test_url: string;
+  test_timeout_secs: number;
+  system_proxy: boolean;
+  minimize_to_tray: boolean;
+}
+
+export interface LatencyResult {
+  id: string;
+  ok: boolean;
+  ms: number | null;
+  error: string | null;
+  ts: number;
 }
 
 export interface Snapshot {
@@ -34,8 +48,14 @@ export interface Snapshot {
   connected: boolean;
   listen_addr: string | null;
   connected_node: string | null;
+  connected_id: string | null;
   logs: LogEntry[];
   version: string;
+  platform: string;
+  desktop: boolean;
+  latency: Record<string, LatencyResult>;
+  testing: string[];
+  system_proxy_active: boolean;
 }
 
 export interface ImportResult {
@@ -56,6 +76,10 @@ export const api = {
     invoke<Snapshot>("connect", { id: id ?? null, port: port ?? null }),
   disconnect: () => invoke<Snapshot>("disconnect"),
   updateSettings: (settings: Settings) => invoke<Snapshot>("update_settings", { settings }),
+  testNodes: (ids?: string[]) => invoke<number>("test_nodes", { ids: ids ?? null }),
+  clearLatency: () => invoke<void>("clear_latency"),
+  getAutostart: () => invoke<boolean>("get_autostart"),
+  setAutostart: (enabled: boolean) => invoke<boolean>("set_autostart", { enabled }),
   clearLogs: () => invoke<void>("clear_logs"),
 };
 
@@ -63,4 +87,69 @@ export function errorText(err: unknown): string {
   if (typeof err === "string") return err;
   if (err instanceof Error) return err.message;
   return String(err);
+}
+
+export async function copyText(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    try {
+      const el = document.createElement("textarea");
+      el.value = text;
+      el.style.position = "fixed";
+      el.style.opacity = "0";
+      document.body.appendChild(el);
+      el.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(el);
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+}
+
+export function formatTime(ts: number): string {
+  const d = new Date(ts);
+  const pad = (n: number) => n.toString().padStart(2, "0");
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+const PROTOCOL_LABEL: Record<string, string> = {
+  vless: "VLESS",
+  trojan: "Trojan",
+  ss: "SS",
+  vmess: "VMess",
+  hy2: "Hysteria2",
+  tuic: "TUIC",
+  wireguard: "WireGuard",
+  wg: "WireGuard",
+  anytls: "AnyTLS",
+};
+
+export function protocolLabel(p: string): string {
+  return PROTOCOL_LABEL[p] ?? p.toUpperCase();
+}
+
+export function platformLabel(platform: string): string {
+  switch (platform) {
+    case "windows":
+      return "Windows";
+    case "macos":
+      return "macOS";
+    case "linux":
+      return "Linux";
+    case "android":
+      return "Android";
+    case "ios":
+      return "iOS";
+    default:
+      return platform;
+  }
+}
+
+export interface Notice {
+  kind: "ok" | "err" | "info";
+  text: string;
 }

@@ -3,26 +3,56 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
+use bytes::Bytes;
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use tauri::{Manager, State};
-use tokio::sync::{oneshot, Mutex as AsyncMutex};
+use tokio::sync::{oneshot, Semaphore, Mutex as AsyncMutex};
 use url::Url;
-use v2rayn_core::{parse_share_link, ProxyOutbound, Socks5Server};
+use v2rayn_core::outbound::Outbound;
+use v2rayn_core::{
+    parse_share_link, ProxyOutbound, Socks5Auth, Socks5Server, TargetAddr,
+};
 
 const MAX_LOGS: usize = 400;
 const DEFAULT_LISTEN_PORT: u16 = 1080;
+const MAX_LATENCY_CONCURRENCY: usize = 6;
 
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+fn platform_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else if cfg!(target_os = "android") {
+        "android"
+    } else if cfg!(target_os = "ios") {
+        "ios"
+    } else {
+        "unknown"
+    }
+}
+
+fn is_desktop() -> bool {
+    cfg!(any(
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "linux"
+    ))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,15 +74,46 @@ pub struct Node {
     pub source: Option<String>,
 }
 
+fn default_listen_port() -> u16 {
+    DEFAULT_LISTEN_PORT
+}
+
+fn default_test_url() -> String {
+    "http://www.gstatic.com/generate_204".to_string()
+}
+
+fn default_test_timeout() -> u64 {
+    5
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
+    #[serde(default = "default_listen_port")]
     pub listen_port: u16,
+    #[serde(default)]
+    pub socks_username: String,
+    #[serde(default)]
+    pub socks_password: String,
+    #[serde(default = "default_test_url")]
+    pub test_url: String,
+    #[serde(default = "default_test_timeout")]
+    pub test_timeout_secs: u64,
+    #[serde(default)]
+    pub system_proxy: bool,
+    #[serde(default)]
+    pub minimize_to_tray: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             listen_port: DEFAULT_LISTEN_PORT,
+            socks_username: String::new(),
+            socks_password: String::new(),
+            test_url: default_test_url(),
+            test_timeout_secs: default_test_timeout(),
+            system_proxy: false,
+            minimize_to_tray: false,
         }
     }
 }
@@ -74,6 +135,15 @@ pub struct LogEntry {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LatencyResult {
+    pub id: String,
+    pub ok: bool,
+    pub ms: Option<u64>,
+    pub error: Option<String>,
+    pub ts: u64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Snapshot {
     pub nodes: Vec<Node>,
@@ -82,8 +152,14 @@ pub struct Snapshot {
     pub connected: bool,
     pub listen_addr: Option<String>,
     pub connected_node: Option<String>,
+    pub connected_id: Option<String>,
     pub logs: Vec<LogEntry>,
     pub version: String,
+    pub platform: String,
+    pub desktop: bool,
+    pub latency: HashMap<String, LatencyResult>,
+    pub testing: Vec<String>,
+    pub system_proxy_active: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -189,6 +265,9 @@ pub struct AppState {
     store: Mutex<Store>,
     logs: Arc<LogBuffer>,
     conn: AsyncMutex<Option<ActiveConn>>,
+    latency: Arc<Mutex<HashMap<String, LatencyResult>>>,
+    testing: Arc<Mutex<HashSet<String>>>,
+    system_proxy_active: AtomicBool,
 }
 
 impl AppState {
@@ -199,6 +278,9 @@ impl AppState {
             store: Mutex::new(store),
             logs,
             conn: AsyncMutex::new(None),
+            latency: Arc::new(Mutex::new(HashMap::new())),
+            testing: Arc::new(Mutex::new(HashSet::new())),
+            system_proxy_active: AtomicBool::new(false),
         }
     }
 
@@ -230,6 +312,12 @@ fn load_store(data_dir: &PathBuf) -> Store {
                 if store.settings.listen_port == 0 {
                     store.settings.listen_port = DEFAULT_LISTEN_PORT;
                 }
+                if store.settings.test_url.trim().is_empty() {
+                    store.settings.test_url = default_test_url();
+                }
+                if store.settings.test_timeout_secs == 0 {
+                    store.settings.test_timeout_secs = default_test_timeout();
+                }
                 store
             }
             Err(e) => {
@@ -238,6 +326,92 @@ fn load_store(data_dir: &PathBuf) -> Store {
             }
         },
         Err(_) => Store::default(),
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod sysproxy {
+    use std::os::windows::process::CommandExt;
+
+    const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    fn reg_add(value: &str, kind: &str, data: &str) -> Result<(), String> {
+        let output = std::process::Command::new("reg")
+            .args(["add", KEY, "/v", value, "/t", kind, "/d", data, "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("调用 reg 失败: {e}"))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "reg 写入失败: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ))
+        }
+    }
+
+    pub fn enable(host_port: &str) -> Result<(), String> {
+        reg_add("ProxyEnable", "REG_DWORD", "1")?;
+        reg_add("ProxyServer", "REG_SZ", &format!("socks={host_port}"))?;
+        reg_add("ProxyOverride", "REG_SZ", "<local>")?;
+        notify_wininet();
+        Ok(())
+    }
+
+    pub fn disable() -> Result<(), String> {
+        reg_add("ProxyEnable", "REG_DWORD", "0")?;
+        notify_wininet();
+        Ok(())
+    }
+
+    fn notify_wininet() {
+        #[link(name = "wininet")]
+        unsafe extern "system" {
+            fn InternetSetOptionW(
+                h_internet: *mut core::ffi::c_void,
+                dw_option: u32,
+                lp_buffer: *mut core::ffi::c_void,
+                dw_buffer_length: u32,
+            ) -> i32;
+        }
+        const INTERNET_OPTION_SETTINGS_CHANGED: u32 = 39;
+        const INTERNET_OPTION_REFRESH: u32 = 37;
+        unsafe {
+            InternetSetOptionW(
+                std::ptr::null_mut(),
+                INTERNET_OPTION_SETTINGS_CHANGED,
+                std::ptr::null_mut(),
+                0,
+            );
+            InternetSetOptionW(
+                std::ptr::null_mut(),
+                INTERNET_OPTION_REFRESH,
+                std::ptr::null_mut(),
+                0,
+            );
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod sysproxy {
+    pub fn enable(_host_port: &str) -> Result<(), String> {
+        Err("当前平台暂不支持自动设置系统代理（仅 Windows）".to_string())
+    }
+
+    pub fn disable() -> Result<(), String> {
+        Ok(())
+    }
+}
+
+fn clear_system_proxy(state: &AppState) {
+    if state.system_proxy_active.swap(false, Ordering::SeqCst) {
+        match sysproxy::disable() {
+            Ok(()) => tracing::info!("已恢复 Windows 系统代理设置"),
+            Err(e) => tracing::warn!("恢复系统代理失败: {e}"),
+        }
     }
 }
 
@@ -399,100 +573,73 @@ fn node_from_link(link: &str, source: Option<String>) -> Node {
         .map(|(_, f)| percent_decode(f))
         .unwrap_or_default();
     let id = hash_id(link);
-    match scheme.as_str() {
-        "vless" | "trojan" => match parse_share_link(link) {
-            Ok(cfg) => {
-                let (ws_path, _) = cfg.ws_request_path();
-                let name = if fragment.trim().is_empty() {
-                    format!("{}:{}", cfg.server, cfg.port)
-                } else {
-                    fragment.trim().to_string()
-                };
-                Node {
-                    id,
-                    name,
-                    link: link.to_string(),
-                    protocol: scheme,
-                    server: cfg.server,
-                    port: cfg.port,
-                    tls: cfg.tls,
-                    sni: cfg.sni,
-                    ws_path,
-                    ws_host: cfg.ws_host,
-                    early_data: cfg.early_data,
-                    supported: true,
-                    error: None,
-                    source,
-                }
-            }
-            Err(e) => {
-                let (server, port) = guess_endpoint(link);
-                let tls = link_has_tls(link);
-                unsupported_node(
-                    id,
-                    &fragment,
-                    link,
-                    &scheme,
-                    server,
-                    port,
-                    tls,
-                    format!("链接解析失败: {e}"),
-                    source,
-                )
-            }
-        },
-        "ss" => {
-            let (server, port) = guess_endpoint(link);
-            unsupported_node(
-                id,
-                &fragment,
-                link,
-                "ss",
-                server,
-                port,
-                false,
-                "当前核心暂不支持 Shadowsocks (ss://)".to_string(),
-                source,
-            )
-        }
-        "vmess" => {
-            let parsed = parse_vmess(link);
-            let (vmess_name, server, port, tls) = match parsed {
-                Some((n, add, p, t)) => (n, add, p, t),
-                None => {
-                    let (s, p) = guess_endpoint(link);
-                    (String::new(), s, p, false)
-                }
-            };
-            let name = if !fragment.trim().is_empty() {
-                fragment
+    if scheme.is_empty() {
+        return unsupported_node(
+            id,
+            &fragment,
+            link,
+            "unknown",
+            String::new(),
+            443,
+            false,
+            "无法识别的链接格式".to_string(),
+            source,
+        );
+    }
+    match parse_share_link(link) {
+        Ok(cfg) => {
+            let (ws_path, _) = cfg.ws_request_path();
+            let name = if fragment.trim().is_empty() {
+                format!("{}:{}", cfg.server, cfg.port)
             } else {
-                vmess_name
+                fragment.trim().to_string()
             };
+            Node {
+                id,
+                name,
+                link: link.to_string(),
+                protocol: scheme,
+                server: cfg.server,
+                port: cfg.port,
+                tls: cfg.tls,
+                sni: cfg.sni,
+                ws_path,
+                ws_host: cfg.ws_host,
+                early_data: cfg.early_data,
+                supported: true,
+                error: None,
+                source,
+            }
+        }
+        Err(e) => {
+            let mut name = fragment;
+            let mut server = String::new();
+            let mut port = 443u16;
+            let mut tls = link_has_tls(link);
+            if scheme == "vmess" {
+                if let Some((vm_name, add, p, t)) = parse_vmess(link) {
+                    if name.trim().is_empty() {
+                        name = vm_name;
+                    }
+                    server = add;
+                    port = p;
+                    tls = t;
+                }
+            }
+            if server.is_empty() {
+                let (s, p) = guess_endpoint(link);
+                server = s;
+                port = p;
+            }
             unsupported_node(
                 id,
                 &name,
                 link,
-                "vmess",
+                &scheme,
                 server,
                 port,
                 tls,
-                "当前核心暂不支持 VMess (vmess://)".to_string(),
-                source,
-            )
-        }
-        other => {
-            let (server, port) = guess_endpoint(link);
-            let tls = link_has_tls(link);
-            unsupported_node(
-                id,
-                &fragment,
-                link,
-                other,
-                server,
-                port,
-                tls,
-                format!("暂不支持的协议: {other}://"),
+                format!("核心暂不支持: {e}"),
                 source,
             )
         }
@@ -506,6 +653,7 @@ fn apply_import(state: &AppState, links: Vec<String>, source: Option<String>) ->
     let mut duplicates = 0usize;
     let mut unsupported = 0usize;
     let mut kinds: HashMap<String, usize> = HashMap::new();
+    let mut new_ids: Vec<String> = Vec::new();
     for link in links {
         if !existing.insert(link.clone()) {
             duplicates += 1;
@@ -516,6 +664,7 @@ fn apply_import(state: &AppState, links: Vec<String>, source: Option<String>) ->
             unsupported += 1;
             *kinds.entry(node.protocol.clone()).or_insert(0) += 1;
         }
+        new_ids.push(node.id.clone());
         store.nodes.push(node);
         added += 1;
     }
@@ -532,6 +681,12 @@ fn apply_import(state: &AppState, links: Vec<String>, source: Option<String>) ->
             .map(|n| n.id.clone());
     }
     drop(store);
+    {
+        let mut latency = state.latency.lock().unwrap_or_else(|e| e.into_inner());
+        for id in &new_ids {
+            latency.remove(id);
+        }
+    }
     state.save();
     let mut message = if added == 0 && duplicates == 0 {
         "未找到可导入的节点链接".to_string()
@@ -548,7 +703,7 @@ fn apply_import(state: &AppState, links: Vec<String>, source: Option<String>) ->
             .collect();
         detail.sort();
         message.push_str(&format!(
-            "；其中 {unsupported} 个协议暂不支持（{}），无法连接",
+            "；其中 {unsupported} 个当前核心无法解析（{}），不可连接",
             detail.join("、")
         ));
     }
@@ -563,7 +718,7 @@ fn apply_import(state: &AppState, links: Vec<String>, source: Option<String>) ->
 fn fetch_subscription(url: &str) -> Result<String, String> {
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(25))
-        .user_agent("v2rayN-Rust/0.1")
+        .user_agent("v2rayN-Rust/0.2")
         .build();
     let resp = agent
         .get(url)
@@ -577,21 +732,88 @@ fn fetch_subscription(url: &str) -> Result<String, String> {
     Ok(body)
 }
 
+async fn measure_node(link: &str, test_url: &str, timeout: Duration) -> Result<u64, String> {
+    let url = Url::parse(test_url).map_err(|e| format!("测速地址无效: {e}"))?;
+    if url.scheme() != "http" {
+        return Err("测速地址仅支持 http://".to_string());
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| "测速地址缺少主机名".to_string())?
+        .to_string();
+    let port = url.port().unwrap_or(80);
+    let mut path = url.path().to_string();
+    if path.is_empty() {
+        path.push('/');
+    }
+    if let Some(query) = url.query() {
+        path.push('?');
+        path.push_str(query);
+    }
+    let config = parse_share_link(link).map_err(|e| format!("节点配置无效: {e}"))?;
+    let outbound = ProxyOutbound::new(config).map_err(|e| format!("构建出站失败: {e}"))?;
+    let target = TargetAddr::from_host_port(&host, port);
+    let started = Instant::now();
+    let work = async {
+        let transport = outbound
+            .connect_tcp(&target)
+            .await
+            .map_err(|e| format!("建立隧道失败: {e}"))?;
+        let (mut reader, mut writer) = transport.split();
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: v2rayN-Rust/{}\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+            env!("CARGO_PKG_VERSION")
+        );
+        writer
+            .send(Bytes::from(request))
+            .await
+            .map_err(|e| format!("发送请求失败: {e}"))?;
+        match reader.recv().await.map_err(|e| format!("读取响应失败: {e}"))? {
+            Some(chunk) if chunk.starts_with(b"HTTP/") => {
+                let _ = writer.close().await;
+                Ok::<(), String>(())
+            }
+            Some(_) => Err("代理返回的不是 HTTP 响应".to_string()),
+            None => Err("连接在收到响应前关闭".to_string()),
+        }
+    };
+    match tokio::time::timeout(timeout, work).await {
+        Ok(Ok(())) => Ok(started.elapsed().as_millis() as u64),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err("超时".to_string()),
+    }
+}
+
 async fn build_snapshot(state: &AppState) -> Snapshot {
     let (nodes, selected_id, settings) = {
         let guard = state.store.lock().unwrap_or_else(|e| e.into_inner());
         (guard.nodes.clone(), guard.selected_id.clone(), guard.settings.clone())
     };
-    let conn_guard = state.conn.lock().await;
-    let (connected, listen_addr, connected_node) = match conn_guard.as_ref() {
-        Some(active) if !active.task.is_finished() => (
-            true,
-            Some(active.addr.clone()),
-            Some(active.node_name.clone()),
-        ),
-        _ => (false, None, None),
+    let (connected, listen_addr, connected_node, connected_id) = {
+        let conn_guard = state.conn.lock().await;
+        match conn_guard.as_ref() {
+            Some(active) if !active.task.is_finished() => (
+                true,
+                Some(active.addr.clone()),
+                Some(active.node_name.clone()),
+                Some(active.node_id.clone()),
+            ),
+            _ => (false, None, None, None),
+        }
     };
-    drop(conn_guard);
+    let latency = state
+        .latency
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let mut testing: Vec<String> = state
+        .testing
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .cloned()
+        .collect();
+    testing.sort();
     Snapshot {
         nodes,
         selected_id,
@@ -599,8 +821,14 @@ async fn build_snapshot(state: &AppState) -> Snapshot {
         connected,
         listen_addr,
         connected_node,
+        connected_id,
         logs: state.logs.snapshot(),
         version: env!("CARGO_PKG_VERSION").to_string(),
+        platform: platform_name().to_string(),
+        desktop: is_desktop(),
+        latency,
+        testing,
+        system_proxy_active: state.system_proxy_active.load(Ordering::SeqCst),
     }
 }
 
@@ -617,6 +845,109 @@ async fn stop_conn(state: &AppState) {
             active.task.abort();
         }
     }
+    drop(guard);
+    clear_system_proxy(state);
+}
+
+async fn do_connect(
+    state: &AppState,
+    id: Option<String>,
+    port: Option<u16>,
+) -> Result<Snapshot, String> {
+    stop_conn(state).await;
+    let (node, listen_port, socks_auth, use_system_proxy) = {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        let target_id = id.or_else(|| store.selected_id.clone());
+        let node = target_id
+            .as_ref()
+            .and_then(|target| store.nodes.iter().find(|n| &n.id == target).cloned())
+            .ok_or_else(|| "请先导入并选择一个节点".to_string())?;
+        let listen_port = port.unwrap_or(store.settings.listen_port);
+        let username = store.settings.socks_username.trim().to_string();
+        let password = store.settings.socks_password.clone();
+        if username.is_empty() != password.is_empty() {
+            return Err("SOCKS5 用户名与密码需同时填写或同时留空".to_string());
+        }
+        let socks_auth = if username.is_empty() {
+            None
+        } else {
+            Some(Socks5Auth { username, password })
+        };
+        (node, listen_port, socks_auth, store.settings.system_proxy)
+    };
+    if !node.supported {
+        let message = node
+            .error
+            .clone()
+            .unwrap_or_else(|| "该节点当前无法连接".to_string());
+        tracing::error!("连接失败: {message}");
+        return Err(message);
+    }
+    let config = parse_share_link(&node.link).map_err(|e| {
+        let message = format!("节点配置无效: {e}");
+        tracing::error!("{message}");
+        message
+    })?;
+    let outbound = Arc::new(ProxyOutbound::new(config).map_err(|e| {
+        let message = format!("构建出站失败: {e}");
+        tracing::error!("{message}");
+        message
+    })?);
+    let auth_enabled = socks_auth.is_some();
+    let server = Socks5Server::bind(("127.0.0.1", listen_port), socks_auth, outbound)
+        .await
+        .map_err(|e| {
+            let message = format!("启动 SOCKS5 入站失败（127.0.0.1:{listen_port}）: {e}");
+            tracing::error!("{message}");
+            message
+        })?;
+    let addr = server.local_addr().map_err(|e| e.to_string())?;
+    let (tx, rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        let result = server
+            .run_with_shutdown(async move {
+                let _ = rx.await;
+            })
+            .await;
+        match result {
+            Ok(()) => tracing::info!("SOCKS5 入站已停止"),
+            Err(e) => tracing::error!("SOCKS5 入站异常退出: {e}"),
+        }
+    });
+    let addr_text = format!("socks5://{addr}");
+    tracing::info!(
+        "已连接节点「{}」({} {}:{}, TLS={}, 认证={}), 本地 SOCKS5 入站监听 {}",
+        node.name,
+        node.protocol.to_uppercase(),
+        node.server,
+        node.port,
+        node.tls,
+        if auth_enabled { "开" } else { "关" },
+        addr_text
+    );
+    if use_system_proxy {
+        match sysproxy::enable(&addr.to_string()) {
+            Ok(()) => {
+                state.system_proxy_active.store(true, Ordering::SeqCst);
+                tracing::info!("已设置 Windows 系统代理 socks={addr}");
+            }
+            Err(e) => tracing::warn!("设置系统代理失败: {e}"),
+        }
+    }
+    *state.conn.lock().await = Some(ActiveConn {
+        shutdown: Some(tx),
+        task,
+        addr: addr_text,
+        node_id: node.id.clone(),
+        node_name: node.name.clone(),
+    });
+    Ok(build_snapshot(state).await)
+}
+
+async fn do_disconnect(state: &AppState) -> Result<Snapshot, String> {
+    stop_conn(state).await;
+    tracing::info!("已断开连接");
+    Ok(build_snapshot(state).await)
 }
 
 #[tauri::command]
@@ -689,6 +1020,16 @@ async fn remove_node(state: State<'_, AppState>, id: String) -> Result<Snapshot,
                 .map(|n| n.id.clone());
         }
     }
+    state
+        .latency
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&id);
+    state
+        .testing
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&id);
     state.save();
     Ok(build_snapshot(&state).await)
 }
@@ -717,96 +1058,172 @@ async fn connect(
     id: Option<String>,
     port: Option<u16>,
 ) -> Result<Snapshot, String> {
-    stop_conn(&state).await;
-    let (node, listen_port) = {
-        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-        let target_id = id.or_else(|| store.selected_id.clone());
-        let node = target_id
-            .as_ref()
-            .and_then(|target| store.nodes.iter().find(|n| &n.id == target).cloned())
-            .ok_or_else(|| "请先导入并选择一个节点".to_string())?;
-        let listen_port = port.unwrap_or(store.settings.listen_port);
-        (node, listen_port)
-    };
-    if !node.supported {
-        let message = node
-            .error
-            .clone()
-            .unwrap_or_else(|| "该节点协议暂不支持".to_string());
-        tracing::error!("连接失败: {message}");
-        return Err(message);
-    }
-    let config = parse_share_link(&node.link).map_err(|e| {
-        let message = format!("节点配置无效: {e}");
-        tracing::error!("{message}");
-        message
-    })?;
-    let outbound = Arc::new(ProxyOutbound::new(config).map_err(|e| {
-        let message = format!("构建出站失败: {e}");
-        tracing::error!("{message}");
-        message
-    })?);
-    let server = Socks5Server::bind(("127.0.0.1", listen_port), None, outbound)
-        .await
-        .map_err(|e| {
-            let message = format!("启动 SOCKS5 入站失败（127.0.0.1:{listen_port}）: {e}");
-            tracing::error!("{message}");
-            message
-        })?;
-    let addr = server.local_addr().map_err(|e| e.to_string())?;
-    let (tx, rx) = oneshot::channel::<()>();
-    let task = tokio::spawn(async move {
-        let result = server
-            .run_with_shutdown(async move {
-                let _ = rx.await;
-            })
-            .await;
-        match result {
-            Ok(()) => tracing::info!("SOCKS5 入站已停止"),
-            Err(e) => tracing::error!("SOCKS5 入站异常退出: {e}"),
-        }
-    });
-    let addr_text = format!("socks5://{addr}");
-    tracing::info!(
-        "已连接节点「{}」({} {}:{}, TLS={}), 本地 SOCKS5 入站监听 {}",
-        node.name,
-        node.protocol.to_uppercase(),
-        node.server,
-        node.port,
-        node.tls,
-        addr_text
-    );
-    *state.conn.lock().await = Some(ActiveConn {
-        shutdown: Some(tx),
-        task,
-        addr: addr_text,
-        node_id: node.id.clone(),
-        node_name: node.name.clone(),
-    });
-    Ok(build_snapshot(&state).await)
+    do_connect(&state, id, port).await
 }
 
 #[tauri::command]
 async fn disconnect(state: State<'_, AppState>) -> Result<Snapshot, String> {
-    stop_conn(&state).await;
-    tracing::info!("已断开连接");
-    Ok(build_snapshot(&state).await)
+    do_disconnect(&state).await
 }
 
 #[tauri::command]
 async fn update_settings(
     state: State<'_, AppState>,
-    settings: Settings,
+    mut settings: Settings,
 ) -> Result<Snapshot, String> {
     if settings.listen_port == 0 {
         return Err("端口需为 1-65535 之间的整数".to_string());
     }
+    if !(1..=60).contains(&settings.test_timeout_secs) {
+        return Err("测速超时需在 1-60 秒之间".to_string());
+    }
+    settings.test_url = settings.test_url.trim().to_string();
+    if !settings.test_url.starts_with("http://") {
+        return Err("测速地址需以 http:// 开头（通过代理请求 HTTP 响应测速）".to_string());
+    }
+    settings.socks_username = settings.socks_username.trim().to_string();
+    if settings.socks_username.is_empty() != settings.socks_password.is_empty() {
+        return Err("SOCKS5 用户名与密码需同时填写或同时留空".to_string());
+    }
     {
         let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-        store.settings.listen_port = settings.listen_port;
+        store.settings = settings;
     }
     state.save();
+    tracing::info!("设置已保存");
     Ok(build_snapshot(&state).await)
+}
+
+#[tauri::command]
+async fn test_nodes(
+    state: State<'_, AppState>,
+    ids: Option<Vec<String>>,
+) -> Result<usize, String> {
+    let (candidates, settings) = {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        let selected: Vec<Node> = match &ids {
+            Some(list) => store
+                .nodes
+                .iter()
+                .filter(|n| list.contains(&n.id))
+                .cloned()
+                .collect(),
+            None => store.nodes.clone(),
+        };
+        (selected, store.settings.clone())
+    };
+    let supported: Vec<Node> = candidates.into_iter().filter(|n| n.supported).collect();
+    if supported.is_empty() {
+        return Err("没有可测速的节点".to_string());
+    }
+    let timeout = Duration::from_secs(settings.test_timeout_secs.clamp(1, 60));
+    let semaphore = Arc::new(Semaphore::new(MAX_LATENCY_CONCURRENCY));
+    let mut started = 0usize;
+    for node in supported {
+        {
+            let mut testing = state.testing.lock().unwrap_or_else(|e| e.into_inner());
+            if !testing.insert(node.id.clone()) {
+                continue;
+            }
+        }
+        started += 1;
+        let latency = state.latency.clone();
+        let testing = state.testing.clone();
+        let test_url = settings.test_url.clone();
+        let semaphore = semaphore.clone();
+        tokio::spawn(async move {
+            let _permit = semaphore.acquire_owned().await.ok();
+            let result = measure_node(&node.link, &test_url, timeout).await;
+            let entry = match result {
+                Ok(ms) => {
+                    tracing::info!("节点「{}」延迟 {} ms", node.name, ms);
+                    LatencyResult {
+                        id: node.id.clone(),
+                        ok: true,
+                        ms: Some(ms),
+                        error: None,
+                        ts: now_ms(),
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("节点「{}」测速失败: {}", node.name, e);
+                    LatencyResult {
+                        id: node.id.clone(),
+                        ok: false,
+                        ms: None,
+                        error: Some(e),
+                        ts: now_ms(),
+                    }
+                }
+            };
+            latency
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(node.id.clone(), entry);
+            testing
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&node.id);
+        });
+    }
+    if started > 0 {
+        tracing::info!(
+            "开始测速 {started} 个节点（{}，超时 {}s）",
+            settings.test_url,
+            timeout.as_secs()
+        );
+    }
+    Ok(started)
+}
+
+#[tauri::command]
+fn clear_latency(state: State<'_, AppState>) -> Result<(), String> {
+    state
+        .latency
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    Ok(())
+}
+
+#[tauri::command]
+fn get_autostart(app: tauri::AppHandle) -> Result<bool, String> {
+    #[cfg(desktop)]
+    {
+        use tauri_plugin_autostart::ManagerExt;
+        return app.autolaunch().is_enabled().map_err(|e| e.to_string());
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = app;
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+fn set_autostart(app: tauri::AppHandle, enabled: bool) -> Result<bool, String> {
+    #[cfg(desktop)]
+    {
+        use tauri_plugin_autostart::ManagerExt;
+        let manager = app.autolaunch();
+        if enabled {
+            manager
+                .enable()
+                .map_err(|e| format!("开启开机自启失败: {e}"))?;
+            tracing::info!("已开启开机自启");
+        } else {
+            manager
+                .disable()
+                .map_err(|e| format!("关闭开机自启失败: {e}"))?;
+            tracing::info!("已关闭开机自启");
+        }
+        return Ok(enabled);
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, enabled);
+        Err("当前平台不支持开机自启设置".to_string())
+    }
 }
 
 #[tauri::command]
@@ -815,9 +1232,88 @@ fn clear_logs(state: State<'_, AppState>) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(desktop)]
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+#[cfg(desktop)]
+fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+    let show = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
+    let toggle = MenuItem::with_id(app, "toggle", "连接 / 断开", true, None::<&str>)?;
+    let separator = PredefinedMenuItem::separator(app)?;
+    let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show, &toggle, &separator, &quit])?;
+    let mut builder = TrayIconBuilder::with_id("main-tray")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .tooltip("v2rayN Rust")
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "show" => show_main_window(app),
+            "toggle" => {
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let state = app.state::<AppState>();
+                    let connected = {
+                        let guard = state.conn.lock().await;
+                        guard
+                            .as_ref()
+                            .map(|active| !active.task.is_finished())
+                            .unwrap_or(false)
+                    };
+                    let result = if connected {
+                        do_disconnect(&state).await
+                    } else {
+                        do_connect(&state, None, None).await
+                    };
+                    if let Err(e) = result {
+                        tracing::error!("托盘操作失败: {e}");
+                    }
+                });
+            }
+            "quit" => {
+                if let Some(state) = app.try_state::<AppState>() {
+                    clear_system_proxy(&state);
+                }
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+    builder.build(app)?;
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let mut builder = tauri::Builder::default();
+    #[cfg(desktop)]
+    {
+        builder = builder.plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            None,
+        ));
+    }
+    let app = builder
         .setup(|app| {
             let logs = Arc::new(LogBuffer::default());
             let _ = tracing_subscriber::fmt()
@@ -832,9 +1328,33 @@ pub fn run() {
                 .app_data_dir()
                 .unwrap_or_else(|_| PathBuf::from("."));
             let state = AppState::new(data_dir, logs);
-            tracing::info!("v2rayN Rust {} 已启动", env!("CARGO_PKG_VERSION"));
+            tracing::info!(
+                "v2rayN Rust {} 已启动 ({})",
+                env!("CARGO_PKG_VERSION"),
+                platform_name()
+            );
             app.manage(state);
+            #[cfg(desktop)]
+            {
+                if let Err(e) = setup_tray(app) {
+                    tracing::warn!("初始化系统托盘失败: {e}");
+                }
+            }
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if let Some(state) = window.try_state::<AppState>() {
+                    let minimize = {
+                        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+                        store.settings.minimize_to_tray
+                    };
+                    if minimize {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             get_snapshot,
@@ -845,10 +1365,21 @@ pub fn run() {
             connect,
             disconnect,
             update_settings,
+            test_nodes,
+            clear_latency,
+            get_autostart,
+            set_autostart,
             clear_logs
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running v2rayN Rust application");
+        .build(tauri::generate_context!())
+        .expect("error while building v2rayN Rust application");
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            if let Some(state) = app_handle.try_state::<AppState>() {
+                clear_system_proxy(&state);
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -932,6 +1463,21 @@ mod tests {
         assert_eq!(node.name, "Tokyo-01");
         drop(store);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_store_json_uses_defaults_for_new_settings() {
+        let store: Store = serde_json::from_str(
+            r#"{"nodes":[],"selected_id":null,"settings":{"listen_port":1080}}"#,
+        )
+        .unwrap();
+        assert_eq!(store.settings.listen_port, 1080);
+        assert_eq!(store.settings.test_url, "http://www.gstatic.com/generate_204");
+        assert_eq!(store.settings.test_timeout_secs, 5);
+        assert!(!store.settings.system_proxy);
+        assert!(!store.settings.minimize_to_tray);
+        assert!(store.settings.socks_username.is_empty());
+        assert!(store.settings.socks_password.is_empty());
     }
 }
 
