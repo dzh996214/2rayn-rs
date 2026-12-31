@@ -20,6 +20,8 @@ pub enum Error {
     Timeout,
     #[error("dns: {0}")]
     Dns(String),
+    #[error("ruleset: {0}")]
+    Ruleset(String),
     #[error("connection closed")]
     Closed,
 }
