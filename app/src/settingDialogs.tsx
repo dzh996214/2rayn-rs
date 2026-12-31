@@ -781,10 +781,19 @@ export function OptionSettingDialog({
     { id: "dns", label: t("DNS 设置") },
     { id: "speed", label: t("测速设置") },
     { id: "sysproxy", label: t("系统代理设置") },
+    { id: "hotkey", label: t("热键设置") },
     { id: "tun", label: t("Tun 模式设置") },
     { id: "core", label: t("Core 类型设置") },
     { id: "advanced", label: t("高级设置") },
   ];
+
+  const restartAdmin = async () => {
+    try {
+      await api.restartAsAdmin();
+    } catch (e) {
+      toast("err", errorText(e));
+    }
+  };
 
   const save = async () => {
     const listen = Number(draft.listen_port);
@@ -962,10 +971,27 @@ export function OptionSettingDialog({
               <span> {t("已启用")} </span>
             </label>
           </Row>
-          <Row label={t("启动后隐藏窗口")}>
+          <Row
+            label={t("启动后隐藏窗口")}
+            hint={t("以 --silent 参数启动或开启此项时，启动后仅显示托盘图标")}
+          >
             <label className="checkbox">
-              <input type="checkbox" checked={false} readOnly disabled />
-              <span> {t("当前版本不支持")} </span>
+              <input
+                type="checkbox"
+                checked={draft.silent_start}
+                onChange={(e) => set("silent_start", e.target.checked)}
+              />
+              <span> {t("启动后隐藏到托盘（静默启动）")} </span>
+            </label>
+          </Row>
+          <Row label={t("系统通知")} hint={t("连接成功/断开、订阅更新、发现新版本时发送系统通知")}>
+            <label className="checkbox">
+              <input
+                type="checkbox"
+                checked={draft.notifications_enabled}
+                onChange={(e) => set("notifications_enabled", e.target.checked)}
+              />
+              <span> {t("启用系统通知")} </span>
             </label>
           </Row>
           <Row label={t("关闭窗口时隐藏至托盘")} hint={t("如果系统没有托盘功能，请不要开启")}>
@@ -1142,17 +1168,59 @@ export function OptionSettingDialog({
 
       {tab === "sysproxy" && (
         <>
-          <Row label={t("系统代理模式")}>
-            <span className="muted"> {t("在底部状态栏的「系统代理」下拉框中切换（仅 Windows 自动写入系统代理）")} </span>
+          <Row label={t("系统代理模式")} hint={t("Windows 写入注册表（ProxyEnable/ProxyServer 或 AutoConfigURL）；Linux 自动配置 GNOME (gsettings) 或 KDE (kwriteconfig5/6)，断开或退出时恢复")}>
+            <span className="muted"> {t("在底部状态栏的「系统代理」下拉框中切换（自动配置系统代理 / Pac 模式 / 清除 / 不改变）")} </span>
           </Row>
-          <Row label={t("自定义系统代理脚本文件路径")}>
-            <input className="tbx" value="" disabled placeholder={t("当前版本不支持")} />
+          <Row label={t("PAC 模式")} hint={t("PAC 文件由本地 HTTP 服务提供（http://127.0.0.1:本地监听端口+3/pac），与手动系统代理互斥切换")}>
+            <span className="muted"> {t("选择「Pac 模式」后生效；未检测到 GNOME/KDE 桌面环境时自动跳过并提示")} </span>
           </Row>
           <Row label={t("例外地址")}>
-            <input className="tbx" value="<local>" disabled />
+            <input className="tbx" value="<local> + 局域网网段" disabled />
           </Row>
-          <Row label={t("高级代理设置，协议选择 (可选)")}>
-            <input className="tbx" value="" disabled placeholder={t("当前版本不支持")} />
+          <Row label={t("以管理员身份重启")} hint={t("Windows 通过 ShellExecute runas 提权重启；Linux 通过 pkexec 重启（TUN 模式需要管理员权限）")}>
+            <button type="button" className="btn btn-default" onClick={() => void restartAdmin()}>
+              {t("以管理员身份重启")}
+            </button>
+          </Row>
+        </>
+      )}
+
+      {tab === "hotkey" && (
+        <>
+          <div className="notice">
+            {t("全局热键在应用最小化或隐藏到托盘时同样生效。格式示例：CommandOrControl+Shift+V、CommandOrControl+Alt+N；留空表示禁用该热键。")}
+          </div>
+          <Row label={t("显示/隐藏主窗口")}>
+            <input
+              className="tbx"
+              value={draft.hotkey_show_window}
+              onChange={(e) => set("hotkey_show_window", e.target.value)}
+              placeholder="CommandOrControl+Shift+V"
+            />
+          </Row>
+          <Row label={t("切换活动节点")}>
+            <input
+              className="tbx"
+              value={draft.hotkey_toggle_node}
+              onChange={(e) => set("hotkey_toggle_node", e.target.value)}
+              placeholder={t("留空禁用，例如 CommandOrControl+Alt+N")}
+            />
+          </Row>
+          <Row label={t("切换路由模式")} hint={t("按 绕过大陆 → 黑名单 → 全局 循环切换")}>
+            <input
+              className="tbx"
+              value={draft.hotkey_toggle_routing}
+              onChange={(e) => set("hotkey_toggle_routing", e.target.value)}
+              placeholder={t("留空禁用，例如 CommandOrControl+Alt+R")}
+            />
+          </Row>
+          <Row label={t("开关系统代理")} hint={t("在 自动配置系统代理 ↔ 清除系统代理 之间切换")}>
+            <input
+              className="tbx"
+              value={draft.hotkey_toggle_sysproxy}
+              onChange={(e) => set("hotkey_toggle_sysproxy", e.target.value)}
+              placeholder={t("留空禁用，例如 CommandOrControl+Alt+P")}
+            />
           </Row>
         </>
       )}

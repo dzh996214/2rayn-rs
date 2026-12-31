@@ -1641,7 +1641,8 @@ select.tbx {
   margin-left: auto;
 }
 
-/* ============================================================
+/* =====================================================}
+
    UX polish (thread I): accent presets, small-font readability,
    interaction states, column manager/resizer, log toolbar,
    status bar hierarchy, dialogs, empty/loading states, toasts.
@@ -2343,4 +2344,30 @@ body.col-resizing {
 }
 .err-text {
   color: var(--danger);
+}
+
+/* ---------- platform integration: update progress ---------- */
+.update-progress {
+  margin: calc(6 * var(--u)) 0;
+  padding: calc(8 * var(--u)) calc(10 * var(--u));
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.update-progress-text {
+  font-size: var(--fs-sm);
+  margin-bottom: calc(6 * var(--u));
+  word-break: break-word;
+}
+.progress {
+  height: calc(8 * var(--u));
+  min-height: 6px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+}
+.progress-bar {
+  height: 100%;
+  background: var(--primary);
+  border-radius: 999px;
+  transition: width 0.15s ease;
 }
