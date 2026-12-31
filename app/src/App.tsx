@@ -200,6 +200,12 @@ export default function App() {
             )}
             {authOn && <span className="badge ws">SOCKS5 需用户名密码认证</span>}
             {snap?.system_proxy_active && <span className="badge tls">系统代理已启用</span>}
+            {snap?.tun_active && <span className="badge tls">TUN 已启用</span>}
+            {!snap?.tun_active && snap?.tun_error && (
+              <span className="badge bad" title={snap.tun_error}>
+                TUN 启动失败
+              </span>
+            )}
           </div>
           <div className="banner-right">
             <span className="banner-hint">在系统 / 浏览器 / 应用中配置 SOCKS5 或 HTTP 代理指向上述地址</span>
@@ -248,7 +254,10 @@ export default function App() {
         <span>
           v2rayN Rust v{snap?.version ?? "0.2.0"} · {snap ? platformLabel(snap.platform) : "…"} · Tauri 2
         </span>
-        <span>TUN 模式（Windows Wintun / Android VpnService / iOS NetworkExtension）将在后续版本加入</span>
+        <span>
+          TUN：Windows Wintun 已支持 · Android VpnService / iOS NetworkExtension 规划中 · 路由规则 / 出站链式 /
+          DoH / 优选 IP 已支持
+        </span>
       </footer>
     </div>
   );

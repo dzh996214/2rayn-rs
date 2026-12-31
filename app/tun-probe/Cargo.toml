@@ -1,0 +1,17 @@
+[package]
+name = "tun-probe"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Type-check harness for the Windows Wintun TUN module (src-tauri/src/tun/win.rs) on non-Windows hosts"
+
+[workspace]
+
+[dependencies]
+async-trait = "0.1"
+tokio = { version = "1", features = ["sync", "net", "time", "rt"] }
+tracing = "0.1"
+v2rayn-core = { path = "stub-core" }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wintun = "0.5"

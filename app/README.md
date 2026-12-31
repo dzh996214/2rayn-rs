@@ -15,19 +15,21 @@
   - DoH 解析：自定义 DoH 服务器（留空用核心默认 223.5.5.5 / 1.1.1.1 / alidns）；「用 DoH 解析节点域名」在连接/测速前解析节点服务器域名并直连解析出的 IP（保持 SNI/Host，失败回退系统 DNS）；设置页可一键测试 DoH 解析。
   - 优选 IP 列表：按 Worker 格式 `IP:port#备注` 解析（核心 `parse_preferred_ip_list`），备注可带 `$socks5://user:pass@host:port`（也支持 `http://` / `https://`）链式代理；设置页实时预览解析结果，节点详情里可为节点选择优选 IP——连接时以优选 IP:port 作为节点服务器地址、保持节点原 SNI/Host，若条目带链式则经该链式代理连接（优先于全局前置代理）。
 - **路由规则（分流）**：`路由` 标签页编辑规则，启用后每个连接（SOCKS5 / HTTP 入站与延迟测试）先按目标地址匹配，自上而下第一条命中生效，未命中走代理。支持 `domain:`（后缀，含子域）/ `full:`（完全匹配）/ `keyword:`（包含）/ `ip:` 与裸 IP / CIDR（IPv4 与 IPv6）→ `direct`（直连）/ `proxy`（代理）/ `block`（阻止）；`#` 注释、行号报错、校验预览、内置「局域网直连」「广告拦截」预设。应用层 `RoutingOutbound` 包装出站链实现，规则存于设置。
+- **TUN 模式（Windows，设置页开关）**：连接时创建 Wintun 虚拟网卡（`198.18.0.1/24`，DNS `198.18.0.2`，MTU 1500）并启动用户态 TCP/IP 协议栈（`netstack-smoltcp` / smoltcp，any-IP 透明代理）：所有 IPv4 TCP 连接按原始目标地址经节点出站链转发，UDP 53（DNS）经节点 `dns_query` 转发，其它 UDP 与 IPv6 不经过 TUN；自动添加默认路由（metric 1）并把节点服务器 / 链式代理地址用主机路由排除在隧道外，断开 / 退出时删除路由并禁用虚拟网卡。需要管理员身份运行且程序目录带 `wintun.dll`（CI 自动从 wintun.net 下载并随安装包分发；也可用环境变量 `V2RAYN_WINTUN_DLL` 指定）。TUN 启动失败时连接仍会建立（仅本地入站），失败原因显示在日志与横幅。协议栈层（`src-tauri/src/tun/mod.rs` 的 `TunDevice` + `start_tun_stack`）与平台无关，并已用 Linux TUN 设备做端到端集成测试（`tests/tun_linux.rs`：真实 TCP 客户端 → TUN → 协议栈 → VLESS/TLS/WS 出站 → mock Worker → 回显；UDP DNS 往返）。
 - **桌面增强**：系统托盘（显示主窗口 / 连接·断开 / 退出，左键点击显示窗口）、关闭窗口最小化到托盘、开机自启（tauri-plugin-autostart）。
 - **Windows 系统代理**：连接时写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`（`ProxyEnable=1`、`ProxyServer=http=127.0.0.1:HTTP端口;https=...;socks=127.0.0.1:SOCKS端口`、`ProxyOverride=<local>`）并通知 WinINET 刷新；断开连接或退出程序时自动关闭。其他平台暂不支持（后续做 Android VpnService / iOS NetworkExtension / TUN）。
 
 ## 目录
 
 - `src/` — React + TS 前端（Vite）：`App.tsx`（外壳/标签页/连接控制）、`NodesTab.tsx`、`RoutingTab.tsx`、`SettingsTab.tsx`、`LogsTab.tsx`、`api.ts`、`styles.css`
-- `src-tauri/` — Rust 后端与 Tauri 配置（`src/lib.rs` 命令与状态、`src/http_inbound.rs` HTTP 代理入站、`src/routing.rs` 路由规则解析与 `RoutingOutbound`、`tests/http_inbound.rs` 集成测试），命令：`get_snapshot` / `import_links` / `import_subscription` / `remove_node` / `select_node` / `connect` / `disconnect` / `update_settings` / `test_nodes` / `clear_latency` / `get_autostart` / `set_autostart` / `clear_logs` / `parse_preferred_ips` / `set_node_preferred_ip` / `test_doh` / `preview_routing_rules`
+- `src-tauri/` — Rust 后端与 Tauri 配置（`src/lib.rs` 命令与状态、`src/http_inbound.rs` HTTP 代理入站、`src/routing.rs` 路由规则解析与 `RoutingOutbound`、`src/tun/` TUN 协议栈与平台设备（`mod.rs` 通用协议栈、`win.rs` Wintun、`linux.rs` 本地验证用 TUN）、`tests/http_inbound.rs` 与 `tests/tun_linux.rs` 集成测试），命令：`get_snapshot` / `import_links` / `import_subscription` / `remove_node` / `select_node` / `connect` / `disconnect` / `update_settings` / `test_nodes` / `clear_latency` / `get_autostart` / `set_autostart` / `clear_logs` / `parse_preferred_ips` / `set_node_preferred_ip` / `test_doh` / `preview_routing_rules`
+- `tun-probe/` — 在非 Windows 主机上对 `src-tauri/src/tun/win.rs` 做 `cargo check --target x86_64-pc-windows-msvc` 的类型检查用探针工程（stub core）
 - `src-tauri/gen/android/` — 已生成的 Android 工程（Tauri CLI 2.13.1 模板），CI 直接构建
 - `.github/workflows/build.yml` — 三端 CI（位于仓库根）
 
 ## 尚未在 UI 暴露 / 未实现的能力
 
-- TUN 模式（Windows Wintun / Android VpnService / iOS NetworkExtension）尚未实现，计划在后续版本加入。
+- Android TUN（VpnService）与 iOS TUN（NetworkExtension）尚未接入：共用协议栈（`tun::start_tun_stack`）已就绪，Android 还需 Kotlin `VpnService`（`VpnService.prepare` 授权 → `Builder.addAddress/addRoute/addDnsServer/addDisallowedApplication(packageName)` → `establish()` 的 fd 经 JNI 交给 Rust 启动协议栈，并加前台服务通知与 `BIND_VPN_SERVICE` 声明）；iOS 需单独的 `NEPacketTunnelProvider` 扩展 target 与 Apple 开发者签名 entitlements（未签名 IPA 无法启用）。两者当前只能使用本地 SOCKS5 / HTTP 入站代理。
 - 出站链式的「前置代理」作用于连接节点服务器；核心 `ProxyOutbound` 不接受自定义拨号器，因此应用层用本地 TCP 中继（127.0.0.1 临时端口）+ 保持 SNI/Host 的方式实现；`turn://` / `sstp://` 链式不在支持范围（用户已确认不做）。
 
 ## 本地开发

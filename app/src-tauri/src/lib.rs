@@ -32,6 +32,7 @@ use v2rayn_core::{
 
 pub mod http_inbound;
 pub mod routing;
+pub mod tun;
 use http_inbound::HttpProxyServer;
 use routing::{parse_rules, rule_views, RouteRuleView, RoutingOutbound};
 
@@ -151,6 +152,8 @@ pub struct Settings {
     pub routing_enabled: bool,
     #[serde(default)]
     pub routing_rules: String,
+    #[serde(default)]
+    pub tun_enabled: bool,
 }
 
 impl Default for Settings {
@@ -172,6 +175,7 @@ impl Default for Settings {
             preferred_ips: String::new(),
             routing_enabled: false,
             routing_rules: String::new(),
+            tun_enabled: false,
         }
     }
 }
@@ -222,6 +226,8 @@ pub struct Snapshot {
     pub preferred_entries: Vec<PreferredIpView>,
     pub routing_rules_parsed: Vec<RouteRuleView>,
     pub routing_error: Option<String>,
+    pub tun_active: bool,
+    pub tun_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -333,29 +339,34 @@ struct ActiveConn {
     node_id: String,
     node_name: String,
     relay: Option<ChainRelay>,
+    tun: Option<tun::TunStack>,
 }
 
 pub struct AppState {
     data_dir: PathBuf,
+    resource_dir: PathBuf,
     store: Mutex<Store>,
     logs: Arc<LogBuffer>,
     conn: AsyncMutex<Option<ActiveConn>>,
     latency: Arc<Mutex<HashMap<String, LatencyResult>>>,
     testing: Arc<Mutex<HashSet<String>>>,
     system_proxy_active: AtomicBool,
+    tun_error: Mutex<Option<String>>,
 }
 
 impl AppState {
-    fn new(data_dir: PathBuf, logs: Arc<LogBuffer>) -> Self {
+    fn new(data_dir: PathBuf, logs: Arc<LogBuffer>, resource_dir: PathBuf) -> Self {
         let store = load_store(&data_dir);
         Self {
             data_dir,
+            resource_dir,
             store: Mutex::new(store),
             logs,
             conn: AsyncMutex::new(None),
             latency: Arc::new(Mutex::new(HashMap::new())),
             testing: Arc::new(Mutex::new(HashSet::new())),
             system_proxy_active: AtomicBool::new(false),
+            tun_error: Mutex::new(None),
         }
     }
 
@@ -1326,6 +1337,7 @@ impl Outbound for FallbackOutbound {
 struct PreparedOutbound {
     outbound: Arc<dyn Outbound>,
     relay: Option<ChainRelay>,
+    exclude_hosts: Vec<String>,
 }
 
 fn is_ip_host(host: &str) -> bool {
@@ -1399,6 +1411,7 @@ async fn prepare_node_outbound(
     }
     let mut config = parse_share_link(&node.link).map_err(|e| format!("节点配置无效: {e}"))?;
     let mut chain = apply_preferred_ip(&mut config, node, settings)?;
+    let mut exclude_hosts = vec![config.server.clone()];
     if node.preferred_ip.is_some() {
         tracing::info!(
             "节点「{}」使用优选 IP → {}:{}",
@@ -1415,6 +1428,9 @@ async fn prepare_node_outbound(
         let chain_outbound = build_chain_outbound(&spec)?;
         let target_host = config.server.clone();
         let target_port = config.port;
+        if !exclude_hosts.contains(&spec.host) {
+            exclude_hosts.push(spec.host.clone());
+        }
         let chain_relay =
             start_chain_relay(chain_outbound, target_host.clone(), target_port).await?;
         point_config_at_relay(&mut config, chain_relay.addr.port());
@@ -1439,6 +1455,7 @@ async fn prepare_node_outbound(
                 let authority = config.host_header();
                 let sni = config.sni.clone().unwrap_or_else(|| host.clone());
                 config.server = first.to_string();
+                exclude_hosts = vec![first.to_string()];
                 if config.ws_host.is_none() {
                     config.ws_host = Some(authority);
                 }
@@ -1492,6 +1509,7 @@ async fn prepare_node_outbound(
     Ok(PreparedOutbound {
         outbound: primary,
         relay,
+        exclude_hosts,
     })
 }
 
@@ -1557,7 +1575,7 @@ async fn build_snapshot(state: &AppState) -> Snapshot {
         let guard = state.store.lock().unwrap_or_else(|e| e.into_inner());
         (guard.nodes.clone(), guard.selected_id.clone(), guard.settings.clone())
     };
-    let (connected, listen_addr, http_listen_addr, connected_node, connected_id) = {
+    let (connected, listen_addr, http_listen_addr, connected_node, connected_id, tun_active) = {
         let conn_guard = state.conn.lock().await;
         match conn_guard.as_ref() {
             Some(active) if !active.task.is_finished() => (
@@ -1566,8 +1584,9 @@ async fn build_snapshot(state: &AppState) -> Snapshot {
                 active.http_addr.clone(),
                 Some(active.node_name.clone()),
                 Some(active.node_id.clone()),
+                active.tun.is_some(),
             ),
-            _ => (false, None, None, None, None),
+            _ => (false, None, None, None, None, false),
         }
     };
     let latency = state
@@ -1607,6 +1626,12 @@ async fn build_snapshot(state: &AppState) -> Snapshot {
         preferred_entries,
         routing_rules_parsed,
         routing_error,
+        tun_active,
+        tun_error: state
+            .tun_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone(),
     }
 }
 
@@ -1638,6 +1663,10 @@ async fn stop_conn(state: &AppState) {
                 let _ = tx.send(());
             }
             let _ = tokio::time::timeout(Duration::from_secs(1), &mut relay.task).await;
+        }
+        if let Some(tun) = active.tun.take() {
+            tun.stop();
+            tracing::info!("TUN 模式已停止");
         }
     }
     drop(guard);
@@ -1688,6 +1717,27 @@ async fn do_connect(
     let socks_outbound: Arc<dyn Outbound> = prepared.outbound.clone();
     let http_outbound: Arc<dyn Outbound> = prepared.outbound.clone();
     let relay = prepared.relay;
+    let mut tun_stack: Option<tun::TunStack> = None;
+    let mut tun_error: Option<String> = None;
+    if settings.tun_enabled {
+        match tun::start_platform_tun(
+            socks_outbound.clone(),
+            prepared.exclude_hosts.clone(),
+            Some(state.resource_dir.clone()),
+        )
+        .await
+        {
+            Ok(stack) => {
+                tracing::info!("TUN 模式已启动");
+                tun_stack = Some(stack);
+            }
+            Err(e) => {
+                tracing::warn!("TUN 模式启动失败: {e}");
+                tun_error = Some(e);
+            }
+        }
+    }
+    *state.tun_error.lock().unwrap_or_else(|e| e.into_inner()) = tun_error;
     let auth_enabled = socks_auth.is_some();
     let server = Socks5Server::bind(("127.0.0.1", listen_port), socks_auth, socks_outbound)
         .await
@@ -1768,6 +1818,7 @@ async fn do_connect(
         node_id: node.id.clone(),
         node_name: node.name.clone(),
         relay,
+        tun: tun_stack,
     });
     Ok(build_snapshot(state).await)
 }
@@ -2191,10 +2242,14 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                 });
             }
             "quit" => {
-                if let Some(state) = app.try_state::<AppState>() {
-                    clear_system_proxy(&state);
-                }
-                app.exit(0);
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Some(state) = app.try_state::<AppState>() {
+                        stop_conn(&state).await;
+                        clear_system_proxy(&state);
+                    }
+                    app.exit(0);
+                });
             }
             _ => {}
         })
@@ -2239,7 +2294,11 @@ pub fn run() {
                 .path()
                 .app_data_dir()
                 .unwrap_or_else(|_| PathBuf::from("."));
-            let state = AppState::new(data_dir, logs);
+            let resource_dir = app
+                .path()
+                .resource_dir()
+                .unwrap_or_else(|_| PathBuf::from("."));
+            let state = AppState::new(data_dir, logs, resource_dir);
             tracing::info!(
                 "v2rayN Rust {} 已启动 ({})",
                 env!("CARGO_PKG_VERSION"),
@@ -2292,6 +2351,9 @@ pub fn run() {
     app.run(|app_handle, event| {
         if let tauri::RunEvent::Exit = event {
             if let Some(state) = app_handle.try_state::<AppState>() {
+                tauri::async_runtime::block_on(async {
+                    stop_conn(&state).await;
+                });
                 clear_system_proxy(&state);
             }
         }
@@ -2423,7 +2485,7 @@ mod tests {
     #[test]
     fn imports_dedups_and_selects_first_supported() {
         let dir = std::env::temp_dir().join(format!("v2rayn-app-test-{}", now_ms()));
-        let state = AppState::new(dir.clone(), Arc::new(LogBuffer::default()));
+        let state = AppState::new(dir.clone(), Arc::new(LogBuffer::default()), PathBuf::new());
         let text = format!("{SS}\n{VLESS}\n{TROJAN}\n{VLESS}");
         let (nodes, errors) = parse_import_text(&text, Some("unit".into()));
         assert_eq!(nodes.len(), 3);
@@ -2523,6 +2585,7 @@ proxies:
         assert!(store.settings.preferred_ips.is_empty());
         assert!(!store.settings.routing_enabled);
         assert!(store.settings.routing_rules.is_empty());
+        assert!(!store.settings.tun_enabled);
     }
 
     #[test]

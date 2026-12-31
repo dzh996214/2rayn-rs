@@ -59,6 +59,7 @@ export interface Settings {
   preferred_ips: string;
   routing_enabled: boolean;
   routing_rules: string;
+  tun_enabled: boolean;
 }
 
 export interface LatencyResult {
@@ -88,6 +89,8 @@ export interface Snapshot {
   preferred_entries: PreferredIpView[];
   routing_rules_parsed: RouteRuleView[];
   routing_error: string | null;
+  tun_active: boolean;
+  tun_error: string | null;
 }
 
 export interface ImportResult {

@@ -2,7 +2,7 @@
 
 [package]
 name = "v2rayn-app"
-version = "0.5.0"
+version = "0.6.0"
 description = "v2rayN Rust client"
 authors = ["v2rayN Rust contributors"]
 edition = "2021"
@@ -22,6 +22,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "net", "io-util"] }
 async-trait = "0.1"
+futures = "0.3"
+netstack-smoltcp = "0.2"
 v2rayn-core = { path = "../../crates/v2rayn-core" }
 ureq = { version = "2.12", default-features = false, features = ["tls", "gzip"] }
 base64 = "0.22"
@@ -34,6 +36,9 @@ tracing-subscriber = "0.3"
 [target.'cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))'.dependencies]
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-autostart = "2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wintun = "0.5"
 
 [dev-dependencies]
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
