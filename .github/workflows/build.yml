@@ -48,21 +48,17 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Fetch wintun.dll (TUN driver)
-        shell: bash
+        shell: pwsh
         run: |
-          set -e
-          mkdir -p ../wintun_dl
-          if curl -fsSL --retry 3 -o ../wintun_dl/wintun.zip https://www.wintun.net/builds/wintun-0.14.1.zip; then
-            tar -xf ../wintun_dl/wintun.zip -C ../wintun_dl
-            if [ -f ../wintun_dl/wintun/bin/amd64/wintun.dll ]; then
-              cp ../wintun_dl/wintun/bin/amd64/wintun.dll src-tauri/wintun.dll
-              echo "Bundling wintun.dll ($(du -h src-tauri/wintun.dll | cut -f1))"
-            else
-              echo "::warning::wintun.dll not found in archive; building without bundled TUN driver"
-            fi
-          else
-            echo "::warning::wintun.dll download failed; building without bundled TUN driver"
-          fi
+          New-Item -ItemType Directory -Force -Path ..\wintun_dl | Out-Null
+          try {
+            Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile "..\wintun_dl\wintun.zip" -UseBasicParsing
+            Expand-Archive -Path "..\wintun_dl\wintun.zip" -DestinationPath "..\wintun_dl" -Force
+            Copy-Item "..\wintun_dl\wintun\bin\amd64\wintun.dll" "src-tauri\wintun.dll" -Force
+            Write-Host "Bundling wintun.dll ($((Get-Item 'src-tauri\wintun.dll').Length) bytes)"
+          } catch {
+            Write-Host "::warning::wintun.dll fetch failed: $_"
+          }
 
       - name: Build Tauri app (NSIS + MSI)
         shell: bash
