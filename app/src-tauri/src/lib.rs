@@ -850,3 +850,88 @@ pub fn run() {
         .run(tauri::generate_context!())
         .expect("error while running v2rayN Rust application");
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VLESS: &str = "vless://11111111-2222-3333-4444-555555555555@example.com:443?encryption=none&security=tls&sni=example.com&type=ws&host=example.com&path=%2Fws%3Fed%3D2048#Tokyo-01";
+    const TROJAN: &str = "trojan://secret-pass@trojan.example.com:443?security=tls&type=ws&path=%2Ftr#Trojan-01";
+    const SS: &str = "ss://YWVzLTEyOC1nY206cGFzcw==@ss.example.com:443#SS-01";
+
+    #[test]
+    fn extracts_plain_and_base64_links() {
+        let plain = format!("{VLESS}\n{TROJAN}\n");
+        let links = extract_links(&plain);
+        assert_eq!(links.len(), 2);
+        assert!(links[0].starts_with("vless://"));
+        assert!(links[1].starts_with("trojan://"));
+
+        let encoded = STANDARD.encode(plain.as_bytes());
+        let decoded = extract_links(&encoded);
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0], VLESS);
+    }
+
+    #[test]
+    fn parses_vless_and_trojan_nodes() {
+        let vless = node_from_link(VLESS, None);
+        assert!(vless.supported, "vless error: {:?}", vless.error);
+        assert_eq!(vless.protocol, "vless");
+        assert_eq!(vless.name, "Tokyo-01");
+        assert_eq!(vless.server, "example.com");
+        assert_eq!(vless.port, 443);
+        assert!(vless.tls);
+        assert_eq!(vless.ws_host.as_deref(), Some("example.com"));
+        assert!(vless.ws_path.starts_with("/ws"), "ws_path={}", vless.ws_path);
+        assert!(vless.ws_path.contains("ed=2048"), "ws_path={}", vless.ws_path);
+
+        let trojan = node_from_link(TROJAN, None);
+        assert!(trojan.supported, "trojan error: {:?}", trojan.error);
+        assert_eq!(trojan.protocol, "trojan");
+        assert_eq!(trojan.name, "Trojan-01");
+        assert_eq!(trojan.server, "trojan.example.com");
+    }
+
+    #[test]
+    fn marks_unsupported_protocols() {
+        let ss = node_from_link(SS, None);
+        assert!(!ss.supported);
+        assert_eq!(ss.protocol, "ss");
+        assert_eq!(ss.name, "SS-01");
+        assert!(ss.error.is_some());
+
+        let vmess_json = r#"{"v":"2","ps":"VMess-01","add":"vm.example.com","port":"8443","id":"11111111-2222-3333-4444-555555555555","net":"ws","tls":"tls"}"#;
+        let vmess_link = format!("vmess://{}", STANDARD.encode(vmess_json.as_bytes()));
+        let vmess = node_from_link(&vmess_link, None);
+        assert!(!vmess.supported);
+        assert_eq!(vmess.protocol, "vmess");
+        assert_eq!(vmess.name, "VMess-01");
+        assert_eq!(vmess.server, "vm.example.com");
+        assert_eq!(vmess.port, 8443);
+        assert!(vmess.tls);
+    }
+
+    #[test]
+    fn imports_dedups_and_selects_first_supported() {
+        let dir = std::env::temp_dir().join(format!("v2rayn-app-test-{}", now_ms()));
+        let state = AppState::new(dir.clone(), Arc::new(LogBuffer::default()));
+        let links = extract_links(&format!("{SS}\n{VLESS}\n{TROJAN}\n{VLESS}"));
+        assert_eq!(links.len(), 3);
+        let result = apply_import(&state, links.clone(), Some("unit".into()));
+        assert_eq!(result.added, 3);
+        assert_eq!(result.unsupported, 1);
+        let result2 = apply_import(&state, links, Some("unit".into()));
+        assert_eq!(result2.added, 0);
+        assert_eq!(result2.duplicates, 3);
+        let store = state.store.lock().unwrap();
+        assert_eq!(store.nodes.len(), 3);
+        let selected = store.selected_id.clone().expect("selection");
+        let node = store.nodes.iter().find(|n| n.id == selected).unwrap();
+        assert!(node.supported);
+        assert_eq!(node.name, "Tokyo-01");
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
