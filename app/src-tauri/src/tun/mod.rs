@@ -9,6 +9,8 @@ use tokio::sync::{watch, Mutex as AsyncMutex};
 use v2rayn_core::outbound::Outbound;
 use v2rayn_core::TargetAddr;
 
+#[cfg(target_os = "android")]
+pub mod android;
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "windows")]
@@ -239,8 +241,8 @@ pub async fn start_tun_stack(
     })
 }
 
-/// Starts TUN mode for the current platform. Currently only Windows (Wintun) is wired; Android
-/// VpnService / iOS NetworkExtension need platform services that are not integrated yet.
+/// Starts TUN mode for the current platform: Windows (Wintun) and Android (VpnService). iOS
+/// NetworkExtension needs a signed app extension and is not wired into the unsigned pipeline.
 pub async fn start_platform_tun(
     outbound: Arc<dyn Outbound>,
     exclude_hosts: Vec<String>,
@@ -250,11 +252,16 @@ pub async fn start_platform_tun(
     {
         win::start_win_tun(outbound, exclude_hosts, dll_dir).await
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "android")]
+    {
+        let _ = (exclude_hosts, dll_dir);
+        android::start_android_tun(outbound).await
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "android")))]
     {
         let _ = (outbound, exclude_hosts, dll_dir);
         Err(
-            "当前平台 TUN 模式尚未接入（Windows 使用 Wintun 已支持；Android 需 VpnService、iOS 需 NetworkExtension 签名扩展）"
+            "当前平台 TUN 模式尚未接入（Windows 使用 Wintun、Android 使用 VpnService 已支持；iOS 需 NetworkExtension 签名扩展）"
                 .to_string(),
         )
     }

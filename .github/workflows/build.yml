@@ -168,6 +168,22 @@ jobs:
           rm -f aligned.apk debug.keystore
           ls -la ../dist
 
+      - name: Verify APK declares VpnService and JNI bridge
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          OUT="../dist/v2rayN-Rust-${VERSION}-android-arm64.apk"
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/${BUILD_TOOLS_VERSION}"
+          "${BUILD_TOOLS}/aapt2" dump xmltree --file AndroidManifest.xml "${OUT}" > manifest.txt
+          grep -q "V2rayVpnService" manifest.txt
+          grep -q "android.net.VpnService" manifest.txt
+          grep -q "BIND_VPN_SERVICE" manifest.txt
+          grep -q "FOREGROUND_SERVICE_SPECIAL_USE" manifest.txt
+          echo "Manifest declares V2rayVpnService (BIND_VPN_SERVICE, foregroundServiceType specialUse) ✓"
+          unzip -p "${OUT}" lib/arm64-v8a/libv2rayn_app_lib.so | strings | grep -q "Java_com_v2rayn_rs_VpnBridge_nativeStartTun"
+          echo "Native bridge symbol Java_com_v2rayn_rs_VpnBridge_nativeStartTun present ✓"
+          rm -f manifest.txt
+
       - uses: actions/upload-artifact@v4
         with:
           name: android-apk

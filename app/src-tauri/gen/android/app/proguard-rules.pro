@@ -19,3 +19,8 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# v2rayN Rust: keep JNI bridge, VpnService and the Tauri VPN plugin (called from Rust by name)
+-keep class com.v2rayn.rs.VpnBridge { *; }
+-keep class com.v2rayn.rs.V2rayVpnService { *; }
+-keep class com.v2rayn.rs.VpnPlugin { *; }

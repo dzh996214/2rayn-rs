@@ -2280,6 +2280,18 @@ pub fn run() {
             None,
         ));
     }
+    #[cfg(target_os = "android")]
+    {
+        builder = builder.plugin(
+            tauri::plugin::Builder::<tauri::Wry>::new("vpn")
+                .setup(|_app, api| {
+                    let handle = api.register_android_plugin("com.v2rayn.rs", "VpnPlugin")?;
+                    tun::android::set_plugin_handle(handle);
+                    Ok(())
+                })
+                .build(),
+        );
+    }
     let app = builder
         .setup(|app| {
             let logs = Arc::new(LogBuffer::default());

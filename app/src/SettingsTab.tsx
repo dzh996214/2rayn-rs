@@ -69,6 +69,8 @@ export default function SettingsTab({
 
   const dirty = JSON.stringify(form) !== savedKey;
   const isWindows = snap.platform === "windows";
+  const isAndroid = snap.platform === "android";
+  const canTun = isWindows || isAndroid;
   const isDesktop = snap.desktop;
 
   const update = <K extends keyof Settings>(key: K, value: Settings[K]) => {
@@ -447,25 +449,34 @@ export default function SettingsTab({
             <div>
               <div className="form-title">连接时启用 TUN（全局接管系统流量）</div>
               <div className="form-desc">
-                Windows：创建 Wintun 虚拟网卡 + 用户态 TCP/IP 协议栈（smoltcp），接管全部 IPv4 TCP
-                连接与 DNS 查询并经节点出站链转发；自动添加默认路由（metric 1），把节点服务器 / 链式代理地址排除在隧道外，断开或退出时清理路由并禁用虚拟网卡。需要以管理员身份运行，且程序目录有{" "}
-                <code className="mono">wintun.dll</code>。
+                {isAndroid ? (
+                  <>
+                    Android：通过 VpnService 建立虚拟网卡（198.18.0.1/30、DNS 198.18.0.2、路由 0.0.0.0/0）并启动前台服务，经同一用户态
+                    TCP/IP 协议栈（smoltcp）接管全部 IPv4 TCP 连接与 DNS 查询并经节点出站链转发；首次连接会弹出系统 VPN
+                    授权对话框，应用自身流量已排除在 VPN 外（不会回环），断开连接时停止 VPN 服务。
+                  </>
+                ) : (
+                  <>
+                    Windows：创建 Wintun 虚拟网卡 + 用户态 TCP/IP 协议栈（smoltcp），接管全部 IPv4 TCP
+                    连接与 DNS 查询并经节点出站链转发；自动添加默认路由（metric 1），把节点服务器 / 链式代理地址排除在隧道外，断开或退出时清理路由并禁用虚拟网卡。需要以管理员身份运行，且程序目录有{" "}
+                    <code className="mono">wintun.dll</code>。
+                  </>
+                )}
               </div>
             </div>
             <Toggle
               checked={form.tun_enabled}
               onChange={(v) => update("tun_enabled", v)}
-              disabled={!isWindows}
+              disabled={!canTun}
             />
           </div>
-          {!isWindows && (
+          {!canTun && (
             <p className="hint warn">
-              当前平台（{platformLabel(snap.platform)}）TUN 尚未接入：Android 需要 VpnService（Kotlin 前台服务 +
-              JNI 传入 tun fd）、iOS 需要 NetworkExtension（需 Apple 开发者签名 entitlements）。仍可使用本地 SOCKS5 /
-              HTTP 入站代理。
+              当前平台（{platformLabel(snap.platform)}）TUN 尚未接入：iOS 需要 NetworkExtension
+              扩展与 Apple 开发者签名 entitlements（未签名 IPA 无法启用）。仍可使用本地 SOCKS5 / HTTP 入站代理。
             </p>
           )}
-          {isWindows && (
+          {canTun && (
             <p className="hint">
               UDP 仅转发 DNS（端口 53，经节点 UDP 转发）；其它 UDP 与 IPv6 流量不经过 TUN。TUN
               启动失败时连接仍会建立（仅本地入站可用），失败原因会显示在日志与顶部横幅。修改后需保存并在下次连接时生效。
