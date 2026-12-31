@@ -8,7 +8,7 @@ import {
   Snapshot,
   NodeInfo,
 } from "./api";
-import { Combo, Icon, MenuItemDef, PopupMenu } from "./ui";
+import { Combo, fontScale, Icon, MenuItemDef, PopupMenu } from "./ui";
 
 export type ToastFn = (kind: "ok" | "err" | "info", text: string) => void;
 
@@ -40,6 +40,9 @@ const COLUMNS: ColumnDef[] = [
   { key: "totalUp", label: "总上传", width: 58 },
   { key: "totalDown", label: "总下载", width: 58 },
 ];
+
+const VIRTUAL_THRESHOLD = 80;
+const OVERSCAN = 8;
 
 interface Row {
   node: NodeInfo;
@@ -175,8 +178,20 @@ export function ProfilesView({
     y: number;
   } | null>(null);
   const [colWidths, setColWidths] = useState<Record<string, number>>({});
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportH, setViewportH] = useState(0);
   const gridRef = useRef<HTMLDivElement>(null);
   const lastClickedRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const el = gridRef.current;
+    if (!el) return;
+    const update = () => setViewportH(el.clientHeight);
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   const subNames = useMemo(() => {
     const map = new Map<string, string>();
@@ -676,6 +691,30 @@ export function ProfilesView({
   const gridCols = COLUMNS.map((c) => colWidths[c.key] ?? c.width);
   const totalWidth = ROWNUM_WIDTH + gridCols.reduce((s, w) => s + w, 0);
 
+  const scale = fontScale();
+  const ROW_HEIGHT = Math.max(1, Math.round(26 * scale));
+  const HEADER_HEIGHT = ROW_HEIGHT;
+  const virtualized = visibleRows.length > VIRTUAL_THRESHOLD;
+  const viewH = viewportH || 600;
+  const firstVisible = virtualized
+    ? Math.min(
+        visibleRows.length,
+        Math.max(0, Math.floor(Math.max(0, scrollTop - HEADER_HEIGHT) / ROW_HEIGHT) - OVERSCAN),
+      )
+    : 0;
+  const lastVisible = virtualized
+    ? Math.max(
+        firstVisible,
+        Math.min(
+          visibleRows.length,
+          Math.ceil((Math.max(0, scrollTop - HEADER_HEIGHT) + viewH) / ROW_HEIGHT) + OVERSCAN,
+        ),
+      )
+    : visibleRows.length;
+  const renderedRows = virtualized ? visibleRows.slice(firstVisible, lastVisible) : visibleRows;
+  const topSpacer = firstVisible * ROW_HEIGHT;
+  const bottomSpacer = (visibleRows.length - lastVisible) * ROW_HEIGHT;
+
   return (
     <div className="profiles">
       <div className="profiles-toolbar">
@@ -778,6 +817,10 @@ export function ProfilesView({
         ref={gridRef}
         tabIndex={0}
         onKeyDown={onKeyDown}
+        onScroll={(e) => {
+          const top = e.currentTarget.scrollTop;
+          setScrollTop((prev) => (prev === top ? prev : top));
+        }}
         onContextMenu={(e) => {
           if ((e.target as HTMLElement).closest("tbody tr")) return;
           openRowMenu(e, null);
@@ -830,46 +873,60 @@ export function ProfilesView({
             </tr>
           </thead>
           <tbody>
-            {visibleRows.map((row, idx) => (
-              <tr
-                key={row.node.id}
-                className={selectedIds.has(row.node.id) ? "selected" : ""}
-                onMouseDown={(e) => onRowMouseDown(e, row)}
-                onDoubleClick={() => {
-                  if (snap.settings.double_click_activate) void setActive(row.node.id);
-                  else onEditServer(row.node);
-                }}
-                onContextMenu={(e) => openRowMenu(e, row)}
-              >
-                <td className="rownum">{idx + 1}</td>
-                <td title={row.configType}>{row.configType}</td>
-                <td title={row.remarks}>
-                  <div className="remarks-cell">
-                    {row.active && <span className="tag">活动</span>}
-                    {!row.node.supported && (
-                      <span className="unsupported-dot" title={row.node.error ?? "当前核心不支持"}>
-                        ⚠
-                      </span>
-                    )}
-                    <span className="remarks-text">{row.remarks}</span>
-                  </div>
-                </td>
-                <td title={row.address}>{row.address}</td>
-                <td>{row.port}</td>
-                <td title={row.network}>{row.network}</td>
-                <td>{row.streamSecurity}</td>
-                <td title={row.subRemarks}>{row.subRemarks}</td>
-                <td className="delay" style={{ color: delayColor(row) }}>
-                  {row.testing ? "…" : row.delayVal}
-                </td>
-                <td>{row.speedVal}</td>
-                <td title={row.ipInfo}>{row.ipInfo}</td>
-                <td className="num">{row.todayUp}</td>
-                <td className="num">{row.todayDown}</td>
-                <td className="num">{row.totalUp}</td>
-                <td className="num">{row.totalDown}</td>
+            {topSpacer > 0 && (
+              <tr style={{ height: topSpacer }}>
+                <td colSpan={COLUMNS.length + 1} style={{ height: topSpacer, padding: 0, border: 0 }} />
               </tr>
-            ))}
+            )}
+            {renderedRows.map((row, i) => {
+              const idx = firstVisible + i;
+              return (
+                <tr
+                  key={row.node.id}
+                  style={{ height: ROW_HEIGHT }}
+                  className={selectedIds.has(row.node.id) ? "selected" : ""}
+                  onMouseDown={(e) => onRowMouseDown(e, row)}
+                  onDoubleClick={() => {
+                    if (snap.settings.double_click_activate) void setActive(row.node.id);
+                    else onEditServer(row.node);
+                  }}
+                  onContextMenu={(e) => openRowMenu(e, row)}
+                >
+                  <td className="rownum">{idx + 1}</td>
+                  <td title={row.configType}>{row.configType}</td>
+                  <td title={row.remarks}>
+                    <div className="remarks-cell">
+                      {row.active && <span className="tag">活动</span>}
+                      {!row.node.supported && (
+                        <span className="unsupported-dot" title={row.node.error ?? "当前核心不支持"}>
+                          ⚠
+                        </span>
+                      )}
+                      <span className="remarks-text">{row.remarks}</span>
+                    </div>
+                  </td>
+                  <td title={row.address}>{row.address}</td>
+                  <td>{row.port}</td>
+                  <td title={row.network}>{row.network}</td>
+                  <td>{row.streamSecurity}</td>
+                  <td title={row.subRemarks}>{row.subRemarks}</td>
+                  <td className="delay" style={{ color: delayColor(row) }}>
+                    {row.testing ? "…" : row.delayVal}
+                  </td>
+                  <td>{row.speedVal}</td>
+                  <td title={row.ipInfo}>{row.ipInfo}</td>
+                  <td className="num">{row.todayUp}</td>
+                  <td className="num">{row.todayDown}</td>
+                  <td className="num">{row.totalUp}</td>
+                  <td className="num">{row.totalDown}</td>
+                </tr>
+              );
+            })}
+            {bottomSpacer > 0 && (
+              <tr style={{ height: bottomSpacer }}>
+                <td colSpan={COLUMNS.length + 1} style={{ height: bottomSpacer, padding: 0, border: 0 }} />
+              </tr>
+            )}
           </tbody>
         </table>
         {visibleRows.length === 0 && (

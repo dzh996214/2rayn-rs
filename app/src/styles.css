@@ -1631,3 +1631,12 @@ select.tbx {
   border-radius: var(--radius-sm);
   font-size: var(--fs-xs);
 }
+
+/* ---------- v0.15.0: large font sizes ---------- */
+.statusbar {
+  flex-wrap: wrap;
+  row-gap: calc(2 * var(--u));
+}
+.sb-speed {
+  margin-left: auto;
+}

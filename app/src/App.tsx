@@ -45,8 +45,49 @@ function resolveTheme(mode: string): "light" | "dark" {
   return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 }
 
+function mergeSnapshot(prev: Snapshot | null, next: Snapshot): Snapshot {
+  if (!prev) return next;
+  const merged: Snapshot = { ...next };
+  if (prev.store_rev === next.store_rev) {
+    merged.nodes = prev.nodes;
+    merged.selected_id = prev.selected_id;
+    merged.settings = prev.settings;
+    merged.subscriptions = prev.subscriptions;
+    merged.preferred_entries = prev.preferred_entries;
+    merged.routing_rules_parsed = prev.routing_rules_parsed;
+    merged.routing_error = prev.routing_error;
+    merged.routing_items = prev.routing_items;
+  }
+  if (next.logs.length === 0 && prev.logs_rev === next.logs_rev) {
+    merged.logs = prev.logs;
+  }
+  return merged;
+}
+
+function snapshotKey(s: Snapshot): string {
+  return [
+    s.store_rev,
+    s.logs_rev,
+    s.connected ? 1 : 0,
+    s.listen_addr ?? "",
+    s.http_listen_addr ?? "",
+    s.connected_node ?? "",
+    s.connected_id ?? "",
+    s.tun_active ? 1 : 0,
+    s.tun_error ?? "",
+    s.system_proxy_active ? 1 : 0,
+    s.testing.join(","),
+    JSON.stringify(s.ruleset),
+    JSON.stringify(s.latency),
+    JSON.stringify(s.traffic),
+    JSON.stringify(s.node_traffic),
+  ].join("|");
+}
+
 export default function App() {
   const [snap, setSnap] = useState<Snapshot | null>(null);
+  const snapRef = useRef<Snapshot | null>(null);
+  const snapKeyRef = useRef<string>("");
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [selectedSub, setSelectedSub] = useState<string>("all");
   const [openMenu, setOpenMenu] = useState<{ id: string; x: number; y: number; items: MenuItemDef[] } | null>(null);
@@ -74,8 +115,15 @@ export default function App() {
     if (pollRef.current) return;
     pollRef.current = true;
     try {
-      const next = await api.snapshot();
-      setSnap(next);
+      const prev = snapRef.current;
+      const next = await api.snapshot(prev?.store_rev ?? null, prev?.logs_rev ?? null);
+      const merged = mergeSnapshot(prev, next);
+      const key = snapshotKey(merged);
+      if (merged !== prev && key !== snapKeyRef.current) {
+        snapRef.current = merged;
+        snapKeyRef.current = key;
+        setSnap(merged);
+      }
     } catch (err) {
       toast("err", `无法连接后端: ${errorText(err)}`);
     } finally {

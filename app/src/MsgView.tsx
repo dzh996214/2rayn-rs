@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, copyText, errorText, LogEntry, Snapshot } from "./api";
 import { Icon, MenuItemDef, PopupMenu } from "./ui";
 
+const MAX_RENDERED_LOGS = 500;
+
 function pad(n: number, w = 2): string {
   return String(n).padStart(w, "0");
 }
@@ -44,7 +46,10 @@ export function MsgView({
     localStorage.setItem("v2rayn.msg.autoscroll", autoScroll ? "1" : "0");
   }, [autoScroll]);
 
-  const lines = useMemo(() => snap.logs.map(formatLog), [snap.logs]);
+  const lines = useMemo(
+    () => snap.logs.slice(-MAX_RENDERED_LOGS).map(formatLog),
+    [snap.logs],
+  );
 
   const filteredText = useMemo(() => {
     const pattern = filter.trim();
