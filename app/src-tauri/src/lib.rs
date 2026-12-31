@@ -26,8 +26,8 @@ use v2rayn_core::outbound::{
 };
 use v2rayn_core::proxy::{ProtocolConfig, ProxyConfig, TransportKind};
 use v2rayn_core::{
-    parse_share_link, parse_subscription_lenient, Error as CoreError, ProxyOutbound, Socks5Auth,
-    Socks5Server, SubscriptionFormat, TargetAddr,
+    format_share_link, parse_share_link, parse_subscription_lenient, Error as CoreError,
+    ProxyOutbound, Socks5Auth, Socks5Server, SubscriptionFormat, TargetAddr,
 };
 
 pub mod http_inbound;
@@ -682,10 +682,15 @@ fn cipher_name(protocol: &ProtocolConfig) -> Option<String> {
 }
 
 fn ech_label(cfg: &ProxyConfig) -> Option<String> {
-    cfg.ech.as_ref().map(|ech| match &ech.sni {
-        Some(sni) => format!("{sni}+{}", ech.doh),
-        None => ech.doh.clone(),
-    })
+    if let Some(ech) = &cfg.ech {
+        return Some(match &ech.sni {
+            Some(sni) => format!("{sni}+{}", ech.doh),
+            None => ech.doh.clone(),
+        });
+    }
+    cfg.ech_config_list
+        .as_ref()
+        .map(|list| format!("ECHConfigList ({} 字节)", list.len()))
 }
 
 fn node_from_config(cfg: &ProxyConfig, link: String, name: String, source: Option<String>) -> Node {
@@ -719,91 +724,10 @@ fn node_from_config(cfg: &ProxyConfig, link: String, name: String, source: Optio
     }
 }
 
-fn encode_param(value: &str) -> String {
-    percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC).to_string()
-}
-
 /// Rebuilds a share link from a parsed ProxyConfig so subscription entries
 /// (Clash / Surge / sing-box / Shadowrocket) can be stored and re-parsed at connect time.
 fn link_from_config(cfg: &ProxyConfig, name: &str) -> String {
-    let host = if cfg.server.contains(':') && !cfg.server.starts_with('[') {
-        format!("[{}]", cfg.server)
-    } else {
-        cfg.server.clone()
-    };
-    let mut params: Vec<(String, String)> = Vec::new();
-    match &cfg.protocol {
-        ProtocolConfig::Vless { .. } => {
-            params.push(("encryption".into(), "none".into()));
-        }
-        ProtocolConfig::Trojan { .. } | ProtocolConfig::Shadowsocks { .. } => {}
-    }
-    let is_ss = matches!(cfg.protocol, ProtocolConfig::Shadowsocks { .. });
-    params.push((
-        "security".into(),
-        if cfg.tls { "tls" } else { "none" }.into(),
-    ));
-    if !is_ss {
-        params.push(("type".into(), transport_name(cfg.transport).into()));
-    }
-    match cfg.transport {
-        TransportKind::Ws => {
-            params.push(("path".into(), cfg.ws_path.clone()));
-            if let Some(host) = &cfg.ws_host {
-                params.push(("host".into(), host.clone()));
-            }
-            if let Some(ed) = cfg.early_data {
-                if ed > 0 {
-                    params.push(("ed".into(), ed.to_string()));
-                }
-            }
-        }
-        TransportKind::Xhttp => {
-            params.push(("path".into(), cfg.ws_path.clone()));
-            if let Some(host) = &cfg.ws_host {
-                params.push(("host".into(), host.clone()));
-            }
-        }
-        TransportKind::Grpc => {
-            params.push(("servicename".into(), cfg.ws_path.clone()));
-            if let Some(authority) = &cfg.ws_host {
-                params.push(("authority".into(), authority.clone()));
-            }
-        }
-    }
-    if let Some(sni) = &cfg.sni {
-        params.push(("sni".into(), sni.clone()));
-    }
-    if !cfg.alpn.is_empty() {
-        params.push(("alpn".into(), cfg.alpn.join(",")));
-    }
-    if let Some(ech) = &cfg.ech {
-        let value = match &ech.sni {
-            Some(sni) => format!("{sni}+{}", ech.doh),
-            None => ech.doh.clone(),
-        };
-        params.push(("ech".into(), value));
-    }
-    let query = params
-        .iter()
-        .map(|(k, v)| format!("{}={}", k, encode_param(v)))
-        .collect::<Vec<_>>()
-        .join("&");
-    let fragment = encode_param(name);
-    match &cfg.protocol {
-        ProtocolConfig::Vless { uuid } => {
-            format!("vless://{uuid}@{host}:{}?{query}#{fragment}", cfg.port)
-        }
-        ProtocolConfig::Trojan { password } => format!(
-            "trojan://{}@{host}:{}?{query}#{fragment}",
-            encode_param(password),
-            cfg.port
-        ),
-        ProtocolConfig::Shadowsocks { password, method } => {
-            let userinfo = STANDARD.encode(format!("{}:{}", method.name(), password));
-            format!("ss://{userinfo}@{host}:{}?{query}#{fragment}", cfg.port)
-        }
-    }
+    format_share_link(cfg, Some(name))
 }
 
 fn node_from_link(link: &str, source: Option<String>) -> Node {
@@ -2488,10 +2412,50 @@ mod tests {
             assert_eq!(cfg.ws_host, cfg2.ws_host, "link={link}");
             assert_eq!(cfg.early_data, cfg2.early_data, "link={link}");
             assert_eq!(ech_label(&cfg), ech_label(&cfg2), "link={link}");
+            assert_eq!(cfg.allow_insecure, cfg2.allow_insecure, "link={link}");
+            assert_eq!(cfg.ech_config_list, cfg2.ech_config_list, "link={link}");
             let node = node_from_link(&rebuilt, None);
             assert!(node.supported, "rebuilt node unsupported: {:?} link={rebuilt}", node.error);
             assert_eq!(node.name, "round-trip");
         }
+    }
+
+    #[test]
+    fn subscription_allow_insecure_and_ech_survive_import() {
+        let ech_bytes = vec![0xfe, 0x0d, 0x00, 0x41, 0x01, 0x02, 0x03];
+        let ech_b64 = STANDARD.encode(&ech_bytes);
+        let clash = format!(
+            r#"proxies:
+  - name: clash-insecure
+    type: vless
+    server: insecure.example.com
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    tls: true
+    servername: insecure.example.com
+    network: ws
+    ws-opts:
+      path: /ws
+    skip-cert-verify: true
+    ech-opts:
+      enable: true
+      config: "{ech_b64}"
+"#
+        );
+        let (nodes, errors) = parse_import_text(&clash, Some("clash".into()));
+        assert_eq!(errors, Vec::<String>::new());
+        assert_eq!(nodes.len(), 1, "nodes: {nodes:?}");
+        let node = &nodes[0];
+        assert!(node.supported, "error: {:?}", node.error);
+        assert_eq!(
+            node.ech.as_deref(),
+            Some(format!("ECHConfigList ({} 字节)", ech_bytes.len()).as_str())
+        );
+        assert!(node.link.contains("allowInsecure=1"), "link={}", node.link);
+        assert!(node.link.contains("ech_config="), "link={}", node.link);
+        let cfg = parse_share_link(&node.link).expect("rebuilt link parses");
+        assert!(cfg.allow_insecure, "link={}", node.link);
+        assert_eq!(cfg.ech_config_list.as_deref(), Some(ech_bytes.as_slice()), "link={}", node.link);
     }
 
     #[test]
