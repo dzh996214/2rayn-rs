@@ -31,6 +31,12 @@ pub struct TunStack {
     tasks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
+impl Drop for TunStack {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 impl TunStack {
     pub fn stop(&self) {
         let _ = self.stop_tx.send(true);
@@ -257,11 +263,16 @@ pub async fn start_platform_tun(
         let _ = (exclude_hosts, dll_dir);
         android::start_android_tun(outbound).await
     }
-    #[cfg(not(any(target_os = "windows", target_os = "android")))]
+    #[cfg(target_os = "linux")]
+    {
+        let _ = dll_dir;
+        linux::start_linux_tun(outbound, exclude_hosts).await
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "android", target_os = "linux")))]
     {
         let _ = (outbound, exclude_hosts, dll_dir);
         Err(
-            "当前平台 TUN 模式尚未接入（Windows 使用 Wintun、Android 使用 VpnService 已支持；iOS 需 NetworkExtension 签名扩展）"
+            "当前平台 TUN 模式尚未接入（Windows 使用 Wintun、Android 使用 VpnService、Linux 使用 /dev/net/tun 已支持；iOS 需 NetworkExtension 签名扩展）"
                 .to_string(),
         )
     }

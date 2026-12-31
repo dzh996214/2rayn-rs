@@ -70,7 +70,8 @@ export default function SettingsTab({
   const dirty = JSON.stringify(form) !== savedKey;
   const isWindows = snap.platform === "windows";
   const isAndroid = snap.platform === "android";
-  const canTun = isWindows || isAndroid;
+  const isLinux = snap.platform === "linux";
+  const canTun = isWindows || isAndroid || isLinux;
   const isDesktop = snap.desktop;
 
   const update = <K extends keyof Settings>(key: K, value: Settings[K]) => {
@@ -426,8 +427,8 @@ export default function SettingsTab({
           </div>
           {!isWindows && (
             <p className="hint warn">
-              当前平台（{platformLabel(snap.platform)}）不支持自动设置系统代理；Android / iOS 的系统级代理 / TUN
-              需 VpnService / NetworkExtension，将在后续版本提供。
+              当前平台（{platformLabel(snap.platform)}）不支持自动设置系统代理（仅 Windows 写入 WinINET 设置）；
+              可使用下方的 TUN 模式全局接管，或手动把应用的 SOCKS5 / HTTP 代理指向本机入站端口。
             </p>
           )}
           {isWindows && (
@@ -454,6 +455,13 @@ export default function SettingsTab({
                     Android：通过 VpnService 建立虚拟网卡（198.18.0.1/30、DNS 198.18.0.2、路由 0.0.0.0/0）并启动前台服务，经同一用户态
                     TCP/IP 协议栈（smoltcp）接管全部 IPv4 TCP 连接与 DNS 查询并经节点出站链转发；首次连接会弹出系统 VPN
                     授权对话框，应用自身流量已排除在 VPN 外（不会回环），断开连接时停止 VPN 服务。
+                  </>
+                ) : isLinux ? (
+                  <>
+                    Linux：创建 TUN 设备 <code className="mono">v2tun0</code>（198.18.0.1/30、DNS 198.18.0.2、MTU 1500），
+                    用 <code className="mono">ip</code> 命令把默认路由指向 TUN（节点服务器 / 链式代理地址走 /32 排除路由），
+                    /etc/resolv.conf 为普通文件时自动改为 198.18.0.2，经同一用户态 TCP/IP 协议栈（smoltcp）转发全部 IPv4 TCP
+                    连接与 DNS 查询；断开或退出时恢复默认路由、DNS 并删除 TUN 设备。需要以 root 运行（或具备 CAP_NET_ADMIN）。
                   </>
                 ) : (
                   <>
