@@ -1,3 +1,19 @@
 /target
 **/*.rs.bk
 .DS_Store
+
+# Tauri app
+app/node_modules/
+app/dist/
+app/src-tauri/target/
+app/src-tauri/gen/android/app/build/
+app/src-tauri/gen/android/build/
+app/src-tauri/gen/android/.gradle/
+app/src-tauri/gen/android/local.properties
+app/src-tauri/gen/android/keystore.properties
+app/src-tauri/gen/android/app/*.keystore
+app/src-tauri/gen/android/app/*.jks
+app/src-tauri/gen/apple/build/
+app/src-tauri/gen/apple/Externals/
+*.keystore
+*.jks

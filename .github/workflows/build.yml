@@ -1,0 +1,257 @@
+name: build
+
+on:
+  push:
+    branches: [main, app]
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: Windows installer (NSIS + MSI)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.15.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: app/pnpm-lock.yaml
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri -> target
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Tauri app (NSIS + MSI)
+        run: pnpm tauri build --bundles nsis,msi --ci
+        env:
+          CI: "true"
+
+      - name: Collect installers
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          mkdir -p ../dist
+          cp src-tauri/target/release/bundle/nsis/*.exe "../dist/v2rayN-Rust-${VERSION}-windows-x64-setup.exe"
+          cp src-tauri/target/release/bundle/msi/*.msi "../dist/v2rayN-Rust-${VERSION}-windows-x64.msi"
+          ls -la ../dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installers
+          path: dist/*
+          if-no-files-found: error
+
+  android:
+    name: Android APK (arm64)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: app
+    env:
+      NDK_VERSION: 29.0.13846066
+      ANDROID_PLATFORM: platforms;android-37.0
+      BUILD_TOOLS_VERSION: 37.0.0
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.15.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: app/pnpm-lock.yaml
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install Android SDK packages (platform, build-tools, NDK)
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager --install "${ANDROID_PLATFORM}" "build-tools;${BUILD_TOOLS_VERSION}" "ndk;${NDK_VERSION}"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri -> target
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Ensure Android project exists
+        run: |
+          if [ ! -d src-tauri/gen/android ]; then
+            pnpm tauri android init --ci --skip-targets-install
+          fi
+
+      - name: Build release APK
+        run: |
+          set -euo pipefail
+          export NDK_HOME="$ANDROID_HOME/ndk/${NDK_VERSION}"
+          pnpm tauri android build --apk --target aarch64 --ci
+
+      - name: Sign APK with debug keystore
+        run: |
+          set -euo pipefail
+          APK=$(find src-tauri/gen/android/app/build/outputs/apk -name '*.apk' | sort | head -1)
+          echo "Built APK: ${APK}"
+          test -n "${APK}"
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/${BUILD_TOOLS_VERSION}"
+          keytool -genkeypair -v -keystore debug.keystore -storepass android -alias androiddebugkey \
+            -keypass android -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1
+          "${BUILD_TOOLS}/zipalign" -f -p 4 "${APK}" aligned.apk
+          VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          OUT="../dist/v2rayN-Rust-${VERSION}-android-arm64.apk"
+          mkdir -p ../dist
+          "${BUILD_TOOLS}/apksigner" sign --ks debug.keystore --ks-pass pass:android --key-pass pass:android \
+            --ks-key-alias androiddebugkey --out "${OUT}" aligned.apk
+          "${BUILD_TOOLS}/apksigner" verify --verbose "${OUT}" | head -5
+          rm -f aligned.apk debug.keystore
+          ls -la ../dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: dist/*.apk
+          if-no-files-found: error
+
+  ios:
+    name: iOS unsigned IPA (arm64)
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.15.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: app/pnpm-lock.yaml
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri -> target
+
+      - name: Install xcodegen
+        run: command -v xcodegen >/dev/null || brew install xcodegen
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Ensure iOS project exists
+        run: |
+          if [ ! -d src-tauri/gen/apple ]; then
+            pnpm tauri ios init --ci --skip-targets-install
+          fi
+
+      - name: Build unsigned iOS app
+        run: pnpm tauri ios build --no-sign --target aarch64 --ci
+        env:
+          CI: "true"
+
+      - name: Collect unsigned IPA
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          mkdir -p ../dist
+          OUT="../dist/v2rayN-Rust-${VERSION}-ios-unsigned.ipa"
+          IPA=$(find src-tauri/gen/apple/build -name '*.ipa' | head -1)
+          if [ -n "${IPA}" ]; then
+            cp "${IPA}" "${OUT}"
+          else
+            APP=$(find src-tauri/gen/apple/build -path '*/Products/Applications/*.app' -type d | head -1)
+            echo "Packaging IPA from ${APP}"
+            test -n "${APP}"
+            rm -rf "${RUNNER_TEMP}/ipa" && mkdir -p "${RUNNER_TEMP}/ipa/Payload"
+            cp -R "${APP}" "${RUNNER_TEMP}/ipa/Payload/"
+            (cd "${RUNNER_TEMP}/ipa" && zip -qry "${OUT}" Payload)
+          fi
+          ls -la ../dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-ipa
+          path: dist/*.ipa
+          if-no-files-found: error
+
+  release:
+    name: GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, android, ios]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: List release assets
+        run: ls -la dist
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          name: v2rayN Rust ${{ github.ref_name }}
+          body: |
+            v2rayN Rust ${{ github.ref_name }} — Windows / Android / iOS 安装包
+
+            | 平台 | 文件 | 说明 |
+            | --- | --- | --- |
+            | Windows x64 | `v2rayN-Rust-*-windows-x64-setup.exe` | NSIS 安装包（另附 `.msi`） |
+            | Android arm64 | `v2rayN-Rust-*-android-arm64.apk` | debug keystore 签名，可直接安装 |
+            | iOS arm64 | `v2rayN-Rust-*-ios-unsigned.ipa` | 未签名，需自行用 Apple ID / 开发者证书签名后侧载 |
+
+            本地 SOCKS5 入站默认监听 `127.0.0.1:1080`，支持 VLESS / Trojan over WebSocket + TLS 节点链接与订阅导入。

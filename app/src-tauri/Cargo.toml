@@ -1,0 +1,33 @@
+[workspace]
+
+[package]
+name = "v2rayn-app"
+version = "0.1.0"
+description = "v2rayN Rust client"
+authors = ["v2rayN Rust contributors"]
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/dzh996214/2rayn-rs"
+
+[lib]
+name = "v2rayn_app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+v2rayn-core = { path = "../../crates/v2rayn-core" }
+ureq = { version = "2.12", default-features = false, features = ["tls", "gzip"] }
+base64 = "0.22"
+url = "2"
+percent-encoding = "2"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+[profile.release]
+strip = true
