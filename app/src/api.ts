@@ -33,6 +33,29 @@ export interface Subscription {
   headers: string;
   memo: string;
   sub_type: string;
+  last_update: number;
+}
+
+export interface TrafficView {
+  today_up: number;
+  today_down: number;
+  total_up: number;
+  total_down: number;
+  proxy_up: number;
+  proxy_down: number;
+  direct_up: number;
+  direct_down: number;
+  proxy_speed_up: number;
+  proxy_speed_down: number;
+  direct_speed_up: number;
+  direct_speed_down: number;
+}
+
+export interface NodeTrafficView {
+  today_up: number;
+  today_down: number;
+  up_total: number;
+  down_total: number;
 }
 
 export interface RoutingItemView {
@@ -93,6 +116,11 @@ export interface Settings {
   tun_enabled: boolean;
   double_click_activate: boolean;
   main_layout: string;
+  log_to_file: boolean;
+  geoip_urls: string;
+  geosite_urls: string;
+  policy_mode: string;
+  policy_group: string;
 }
 
 export interface LatencyResult {
@@ -142,6 +170,8 @@ export interface Snapshot {
   ruleset: RulesetStatus;
   subscriptions: Subscription[];
   routing_items: RoutingItemView[];
+  traffic: TrafficView;
+  node_traffic: Record<string, NodeTrafficView>;
 }
 
 export interface ImportResult {
@@ -197,6 +227,7 @@ export const api = {
   exportNodeConfigToFile: (id: string) => invoke<string>("export_node_config_to_file", { id }),
   exportLinksBase64: (ids: string[]) => invoke<string>("export_links_base64", { ids }),
   qrSvg: (text: string) => invoke<string>("qr_svg", { text }),
+  scanQrImage: (path?: string | null) => invoke<string>("scan_qr_image", { path: path ?? null }),
   checkUpdate: () => invoke<UpdateInfo>("check_update"),
   openDataDir: () => invoke<string>("open_data_dir"),
   openUrl: (url: string) => invoke<void>("open_url", { url }),

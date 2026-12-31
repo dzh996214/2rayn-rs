@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -10,19 +10,22 @@ use v2rayn_core::outbound::{DirectOutbound, Outbound};
 use v2rayn_core::transport::BoxedTransport;
 use v2rayn_core::{Error as CoreError, Result as CoreResult};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RouteAction {
     Direct,
     Proxy,
     Block,
+    /// Route through the nodes of a subscription group (remarks or id).
+    Group(String),
 }
 
 impl RouteAction {
-    pub fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> String {
         match self {
-            RouteAction::Direct => "direct",
-            RouteAction::Proxy => "proxy",
-            RouteAction::Block => "block",
+            RouteAction::Direct => "direct".to_string(),
+            RouteAction::Proxy => "proxy".to_string(),
+            RouteAction::Block => "block".to_string(),
+            RouteAction::Group(name) => format!("group:{name}"),
         }
     }
 }
@@ -98,17 +101,30 @@ fn parse_rule_line(line: &str, line_no: usize) -> Result<RouteRule, String> {
     }
     if parts.len() > 2 {
         return Err(format!(
-            "第 {line_no} 行: 规则格式应为「匹配模式,动作」，多余内容: {line}"
+            "第 {line_no} 行: 规则格式应为「匹配模式,动作」（group:<分组名> 中间不能有空格），多余内容: {line}"
         ));
     }
-    let action = match parts[1].to_ascii_lowercase().as_str() {
-        "direct" | "直连" => RouteAction::Direct,
-        "proxy" | "代理" => RouteAction::Proxy,
-        "block" | "阻止" => RouteAction::Block,
-        other => {
-            return Err(format!(
-                "第 {line_no} 行: 未知动作 {other}（可用 direct / proxy / block）"
-            ))
+    let action_raw = parts[1].trim();
+    let action = if let Some(rest) = action_raw
+        .strip_prefix("group:")
+        .or_else(|| action_raw.strip_prefix("GROUP:"))
+        .or_else(|| action_raw.strip_prefix("分组:"))
+    {
+        let name = rest.trim();
+        if name.is_empty() {
+            return Err(format!("第 {line_no} 行: group: 需要指定订阅分组名或 id"));
+        }
+        RouteAction::Group(name.to_string())
+    } else {
+        match action_raw.to_ascii_lowercase().as_str() {
+            "direct" | "直连" => RouteAction::Direct,
+            "proxy" | "代理" => RouteAction::Proxy,
+            "block" | "阻止" => RouteAction::Block,
+            other => {
+                return Err(format!(
+                    "第 {line_no} 行: 未知动作 {other}（可用 direct / proxy / block / group:<分组名>）"
+                ))
+            }
         }
     };
     let pattern = parts[0].trim();
@@ -160,8 +176,8 @@ fn parse_rule_line(line: &str, line_no: usize) -> Result<RouteRule, String> {
     };
     Ok(RouteRule {
         matcher,
-        action,
         raw: format!("{},{}", pattern, action.as_str()),
+        action,
         line: line_no,
     })
 }
@@ -197,7 +213,7 @@ fn rule_view(rule: &RouteRule) -> RouteRuleView {
         line: rule.line,
         kind: kind.to_string(),
         pattern,
-        action: rule.action.as_str().to_string(),
+        action: rule.action.as_str(),
     }
 }
 
@@ -350,7 +366,7 @@ pub fn rule_action(
 ) -> Option<RouteAction> {
     for rule in rules {
         if rule_matches(rule, target, geo) {
-            return Some(rule.action);
+            return Some(rule.action.clone());
         }
     }
     None
@@ -378,6 +394,8 @@ pub struct RoutingOutbound {
     direct: DirectOutbound,
     default_action: RouteAction,
     geo: Option<Arc<GeoRules>>,
+    groups: HashMap<String, Arc<dyn Outbound>>,
+    direct_counter: Option<Arc<crate::traffic::TrafficStats>>,
 }
 
 impl RoutingOutbound {
@@ -398,6 +416,8 @@ impl RoutingOutbound {
             direct: DirectOutbound::default(),
             default_action,
             geo: None,
+            groups: HashMap::new(),
+            direct_counter: None,
         }
     }
 
@@ -406,31 +426,79 @@ impl RoutingOutbound {
         self.geo = Some(geo);
         self
     }
+
+    /// Attaches per-group outbounds used by `group:<name>` rules.
+    pub fn with_groups(mut self, groups: HashMap<String, Arc<dyn Outbound>>) -> Self {
+        self.groups = groups;
+        self
+    }
+
+    /// Counts direct (bypassed) traffic into the shared traffic statistics.
+    pub fn with_direct_counter(mut self, stats: Arc<crate::traffic::TrafficStats>) -> Self {
+        self.direct_counter = Some(stats);
+        self
+    }
+
+    fn group(&self, name: &str) -> Option<Arc<dyn Outbound>> {
+        if let Some(outbound) = self.groups.get(name) {
+            return Some(outbound.clone());
+        }
+        let lower = name.to_ascii_lowercase();
+        self.groups
+            .iter()
+            .find(|(key, _)| key.to_ascii_lowercase() == lower)
+            .map(|(_, outbound)| outbound.clone())
+    }
+
+    async fn direct_connect(&self, target: &TargetAddr) -> CoreResult<BoxedTransport> {
+        match &self.direct_counter {
+            Some(stats) => {
+                let outbound: Arc<dyn Outbound> = Arc::new(self.direct.clone());
+                let counted = crate::traffic::CountingOutbound::new(outbound, stats.clone(), None, true);
+                counted.connect_tcp(target).await
+            }
+            None => self.direct.connect_tcp(target).await,
+        }
+    }
 }
 
 #[async_trait::async_trait]
 impl Outbound for RoutingOutbound {
     async fn connect_tcp(&self, target: &TargetAddr) -> CoreResult<BoxedTransport> {
-        match rule_action(&self.rules, target, self.geo.as_deref()).unwrap_or(self.default_action) {
+        match rule_action(&self.rules, target, self.geo.as_deref()).unwrap_or(self.default_action.clone()) {
             RouteAction::Direct => {
                 tracing::debug!("路由: {target} → 直连");
-                self.direct.connect_tcp(target).await
+                self.direct_connect(target).await
             }
             RouteAction::Block => {
                 tracing::info!("路由: {target} → 阻止");
                 Err(CoreError::Protocol(format!("已按路由规则阻止: {target}")))
             }
             RouteAction::Proxy => self.proxy.connect_tcp(target).await,
+            RouteAction::Group(name) => match self.group(&name) {
+                Some(outbound) => {
+                    tracing::debug!("路由: {target} → 分组「{name}」");
+                    outbound.connect_tcp(target).await
+                }
+                None => {
+                    tracing::warn!("路由分组「{name}」不存在，回退到活动节点");
+                    self.proxy.connect_tcp(target).await
+                }
+            },
         }
     }
 
     async fn dns_query(&self, server: &TargetAddr, query: &[u8]) -> CoreResult<Bytes> {
-        match rule_action(&self.rules, server, self.geo.as_deref()).unwrap_or(self.default_action) {
+        match rule_action(&self.rules, server, self.geo.as_deref()).unwrap_or(self.default_action.clone()) {
             RouteAction::Direct => self.direct.dns_query(server, query).await,
             RouteAction::Block => Err(CoreError::Protocol(format!(
                 "已按路由规则阻止 DNS 查询: {server}"
             ))),
             RouteAction::Proxy => self.proxy.dns_query(server, query).await,
+            RouteAction::Group(name) => match self.group(&name) {
+                Some(outbound) => outbound.dns_query(server, query).await,
+                None => self.proxy.dns_query(server, query).await,
+            },
         }
     }
 }
@@ -601,6 +669,47 @@ sub.test.org proxy
             ]
         );
     }
+    #[tokio::test]
+    async fn routing_outbound_dispatches_group_rules() {
+        let proxy = Arc::new(RecordingOutbound {
+            calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let group = Arc::new(RecordingOutbound {
+            calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let rules = parse_rules("domain:grouped.test,group:HK\ndomain:missing.test,group:NoSuchGroup").unwrap();
+        let views = rule_views(&rules);
+        assert_eq!(views[0].action, "group:HK");
+        assert_eq!(views[1].action, "group:NoSuchGroup");
+        let mut groups: HashMap<String, Arc<dyn Outbound>> = HashMap::new();
+        groups.insert("hk".to_string(), group.clone() as Arc<dyn Outbound>);
+        let outbound = RoutingOutbound::new(rules, proxy.clone()).with_groups(groups);
+
+        let grouped = outbound
+            .connect_tcp(&TargetAddr::domain("www.grouped.test", 443))
+            .await
+            .err()
+            .expect("grouped")
+            .to_string();
+        assert!(grouped.contains("proxy-called"), "grouped error: {grouped}");
+        assert_eq!(
+            group.calls.lock().unwrap().clone(),
+            vec!["tcp:www.grouped.test:443".to_string()]
+        );
+
+        let missing = outbound
+            .connect_tcp(&TargetAddr::domain("missing.test", 443))
+            .await
+            .err()
+            .expect("missing group falls back to proxy")
+            .to_string();
+        assert!(missing.contains("proxy-called"), "missing error: {missing}");
+        assert_eq!(
+            proxy.calls.lock().unwrap().clone(),
+            vec!["tcp:missing.test:443".to_string()]
+        );
+    }
+
     #[test]
     fn default_action_can_be_direct_for_blacklist_mode() {
         let rules = parse_rules("domain:google.com,proxy\nkeyword:ads,block").unwrap();

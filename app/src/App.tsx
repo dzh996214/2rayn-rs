@@ -46,7 +46,7 @@ export default function App() {
   const [dialog, setDialog] = useState<DialogState | null>(null);
   const [themeMode, setThemeMode] = useState(() => localStorage.getItem("v2rayn.theme") ?? "system");
   const [fontSize, setFontSize] = useState(() => Number(localStorage.getItem("v2rayn.fontsize") ?? "13") || 13);
-  const [split, setSplit] = useState(() => Number(localStorage.getItem("v2rayn.split") ?? "50") || 50);
+  const [split, setSplit] = useState(() => Number(localStorage.getItem("v2rayn.split") ?? "62") || 62);
   const [tabPage, setTabPage] = useState<"profiles" | "msg">("profiles");
   const pollRef = useRef(false);
   const toastSeq = useRef(1);
@@ -148,6 +148,17 @@ export default function App() {
     await refresh();
   }, [refresh, toast]);
 
+  const scanQr = useCallback(async () => {
+    try {
+      const text = await api.scanQrImage(null);
+      const res = await api.importLinks(text, null);
+      toast(res.added > 0 ? "ok" : "info", `已识别二维码：${res.message}`);
+    } catch (e) {
+      toast("err", errorText(e));
+    }
+    await refresh();
+  }, [refresh, toast]);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -217,7 +228,7 @@ export default function App() {
             } as MenuItemDef,
           ]
         : []),
-      { key: "scanImage", label: "扫描图片中的二维码", disabled: true, title: "当前版本不支持二维码扫描" },
+      { key: "scanImage", label: "扫描图片中的二维码", onClick: () => void scanQr() },
       { key: "sep1", separator: true },
       {
         key: "custom",
@@ -395,7 +406,7 @@ export default function App() {
   };
 
   const menus = buildMenus();
-  const layout = snap?.settings.main_layout ?? "horizontal";
+  const layout = snap?.settings.main_layout ?? "vertical";
   const themeOptions = [
     { value: "system", label: "跟随系统" },
     { value: "light", label: "浅色" },

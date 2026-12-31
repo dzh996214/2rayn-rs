@@ -4,7 +4,7 @@ use std::hash::{Hash, Hasher};
 use std::io::{self, Read, Write};
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -35,8 +35,10 @@ use v2rayn_core::{
 pub mod geo;
 pub mod http_inbound;
 pub mod routing;
+pub mod traffic;
 pub mod tun;
 use geo::DbMeta;
+use traffic::{CountingOutbound, NodeTrafficView, TrafficStats, TrafficView};
 use routing::{
     geo_codes, parse_rules, rule_views, uses_geo_rules, GeoRules, RouteAction, RouteRuleView,
     RoutingOutbound,
@@ -127,6 +129,8 @@ pub struct Subscription {
     pub memo: String,
     #[serde(default)]
     pub sub_type: String,
+    #[serde(default)]
+    pub last_update: u64,
 }
 
 fn default_true() -> bool {
@@ -199,8 +203,26 @@ pub struct Settings {
     pub sys_proxy_mode: String,
     #[serde(default = "default_true")]
     pub double_click_activate: bool,
-    #[serde(default)]
+    #[serde(default = "default_main_layout")]
     pub main_layout: String,
+    #[serde(default)]
+    pub log_to_file: bool,
+    #[serde(default)]
+    pub geoip_urls: String,
+    #[serde(default)]
+    pub geosite_urls: String,
+    #[serde(default = "default_policy_mode")]
+    pub policy_mode: String,
+    #[serde(default)]
+    pub policy_group: String,
+}
+
+fn default_main_layout() -> String {
+    "vertical".to_string()
+}
+
+fn default_policy_mode() -> String {
+    "off".to_string()
 }
 
 const DEFAULT_ROUTING_RULES: &str = "# 局域网与回环直连\nip:127.0.0.0/8,direct\nip:10.0.0.0/8,direct\nip:172.16.0.0/12,direct\nip:192.168.0.0/16,direct\nip:169.254.0.0/16,direct\n# GeoIP / GeoSite 规则集（绕过大陆：私有地址与国内 IP / 域名直连；需「更新规则集」，未下载时退回下方静态列表）\ngeoip:private,direct\ngeoip:cn,direct\ngeosite:private,direct\ngeosite:cn,direct\n# 国内常见域名直连（静态回退）\ndomain:cn,direct\ndomain:baidu.com,direct\ndomain:qq.com,direct\ndomain:weixin.qq.com,direct\ndomain:tencent.com,direct\ndomain:taobao.com,direct\ndomain:tmall.com,direct\ndomain:alipay.com,direct\ndomain:alicdn.com,direct\ndomain:aliyun.com,direct\ndomain:aliyuncs.com,direct\ndomain:jd.com,direct\ndomain:163.com,direct\ndomain:126.com,direct\ndomain:bilibili.com,direct\ndomain:hdslb.com,direct\ndomain:zhihu.com,direct\ndomain:weibo.com,direct\ndomain:sina.com.cn,direct\ndomain:sohu.com,direct\ndomain:douyin.com,direct\ndomain:bytedance.com,direct\ndomain:toutiao.com,direct\ndomain:iqiyi.com,direct\ndomain:youku.com,direct\ndomain:meituan.com,direct\ndomain:xiaomi.com,direct\ndomain:huawei.com,direct\ndomain:12306.cn,direct\ndomain:gov.cn,direct\ndomain:edu.cn,direct";
@@ -244,7 +266,12 @@ impl Default for Settings {
             tun_enabled: false,
             sys_proxy_mode: "set".to_string(),
             double_click_activate: true,
-            main_layout: "horizontal".to_string(),
+            main_layout: default_main_layout(),
+            log_to_file: false,
+            geoip_urls: String::new(),
+            geosite_urls: String::new(),
+            policy_mode: default_policy_mode(),
+            policy_group: String::new(),
         }
     }
 }
@@ -259,6 +286,8 @@ pub struct Store {
     pub settings: Settings,
     #[serde(default)]
     pub subscriptions: Vec<Subscription>,
+    #[serde(default)]
+    pub schema_version: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -302,6 +331,8 @@ pub struct Snapshot {
     pub ruleset: RulesetStatus,
     pub subscriptions: Vec<Subscription>,
     pub routing_items: Vec<RoutingItemView>,
+    pub traffic: TrafficView,
+    pub node_traffic: HashMap<String, NodeTrafficView>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -357,23 +388,47 @@ pub struct ImportResult {
 #[derive(Default)]
 struct LogBuffer {
     entries: Mutex<VecDeque<LogEntry>>,
+    dir: Mutex<Option<PathBuf>>,
 }
 
 impl LogBuffer {
+    fn set_dir(&self, dir: Option<PathBuf>) {
+        *self.dir.lock().unwrap_or_else(|e| e.into_inner()) = dir;
+    }
+
     fn push(&self, level: &str, message: impl Into<String>) {
         let message = message.into();
         if message.trim().is_empty() {
             return;
         }
+        let entry = LogEntry {
+            ts: now_ms(),
+            level: level.to_string(),
+            message,
+        };
+        let dir = self
+            .dir
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(dir) = dir {
+            let _ = fs::create_dir_all(&dir);
+            let path = dir.join(format!("{}.log", traffic::date_string(entry.ts)));
+            if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
+                let _ = writeln!(
+                    file,
+                    "{} - {} {}",
+                    traffic::datetime_string(entry.ts),
+                    entry.level.to_uppercase(),
+                    entry.message
+                );
+            }
+        }
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         while guard.len() >= MAX_LOGS {
             guard.pop_front();
         }
-        guard.push_back(LogEntry {
-            ts: now_ms(),
-            level: level.to_string(),
-            message,
-        });
+        guard.push_back(entry);
     }
 
     fn snapshot(&self) -> Vec<LogEntry> {
@@ -464,12 +519,17 @@ pub struct AppState {
     rulesets: RulesetCache,
     geo: AsyncMutex<Option<(Arc<GeoRules>, (HashSet<String>, HashSet<String>))>>,
     ruleset_warning: Mutex<Option<String>>,
+    traffic: Arc<TrafficStats>,
 }
 
 impl AppState {
     fn new(data_dir: PathBuf, logs: Arc<LogBuffer>, resource_dir: PathBuf) -> Self {
         let store = load_store(&data_dir);
         let rulesets = RulesetCache::new(data_dir.join("rulesets"));
+        let traffic = Arc::new(TrafficStats::load(data_dir.join("traffic.json")));
+        if store.settings.log_to_file {
+            logs.set_dir(Some(data_dir.join("logs")));
+        }
         Self {
             data_dir,
             resource_dir,
@@ -483,7 +543,21 @@ impl AppState {
             rulesets,
             geo: AsyncMutex::new(None),
             ruleset_warning: Mutex::new(None),
+            traffic,
         }
+    }
+
+    fn custom_ruleset_urls(&self, geoip: bool) -> Vec<String> {
+        let settings = {
+            let guard = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            guard.settings.clone()
+        };
+        let text = if geoip {
+            &settings.geoip_urls
+        } else {
+            &settings.geosite_urls
+        };
+        parse_url_list(text)
     }
 
     async fn geoip_db(
@@ -501,11 +575,9 @@ impl AppState {
                 Err(e) => cache_error = Some(e),
             }
         }
-        let bytes = download_ruleset(
-            &self.rulesets.geoip_urls,
-            self.rulesets.timeout,
-            self.rulesets.max_bytes,
-        )
+        let mut urls = self.custom_ruleset_urls(true);
+        urls.extend(self.rulesets.geoip_urls.iter().cloned());
+        let bytes = download_ruleset(&urls, self.rulesets.timeout, self.rulesets.max_bytes)
         .await
         .map_err(|download_error| {
             let cache_state = match cache_error {
@@ -537,11 +609,9 @@ impl AppState {
                 Err(e) => cache_error = Some(e),
             }
         }
-        let bytes = download_ruleset(
-            &self.rulesets.geosite_urls,
-            self.rulesets.timeout,
-            self.rulesets.max_bytes,
-        )
+        let mut urls = self.custom_ruleset_urls(false);
+        urls.extend(self.rulesets.geosite_urls.iter().cloned());
+        let bytes = download_ruleset(&urls, self.rulesets.timeout, self.rulesets.max_bytes)
         .await
         .map_err(|download_error| {
             let cache_state = match cache_error {
@@ -673,6 +743,13 @@ impl AppState {
     }
 }
 
+fn parse_url_list(text: &str) -> Vec<String> {
+    text.lines()
+        .map(|line| line.split('#').next().unwrap_or("").trim().to_string())
+        .filter(|line| line.starts_with("http://") || line.starts_with("https://"))
+        .collect()
+}
+
 fn subscription_default_name(url: &str, index: usize) -> String {
     Url::parse(url)
         .ok()
@@ -706,6 +783,7 @@ fn migrate_store(store: &mut Store) {
                 headers: String::new(),
                 memo: String::new(),
                 sub_type: String::new(),
+                last_update: 0,
             });
             for node in store.nodes.iter_mut() {
                 if node.source.as_deref() == Some(src.as_str()) {
@@ -732,8 +810,17 @@ fn migrate_store(store: &mut Store) {
             "clear".to_string()
         };
     }
+    if store.schema_version < 2 {
+        if store.settings.main_layout.is_empty() || store.settings.main_layout == "horizontal" {
+            store.settings.main_layout = "vertical".to_string();
+        }
+        store.schema_version = 2;
+    }
     if store.settings.main_layout.is_empty() {
-        store.settings.main_layout = "horizontal".to_string();
+        store.settings.main_layout = default_main_layout();
+    }
+    if store.settings.policy_mode.is_empty() {
+        store.settings.policy_mode = default_policy_mode();
     }
 }
 
@@ -1609,6 +1696,142 @@ impl Outbound for FallbackOutbound {
     }
 }
 
+struct PolicyOutbound {
+    members: Vec<(String, Arc<dyn Outbound>)>,
+    next: AtomicUsize,
+}
+
+impl PolicyOutbound {
+    fn new(members: Vec<(String, Arc<dyn Outbound>)>) -> Self {
+        Self {
+            members,
+            next: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Outbound for PolicyOutbound {
+    async fn connect_tcp(&self, target: &TargetAddr) -> v2rayn_core::Result<v2rayn_core::transport::BoxedTransport> {
+        let count = self.members.len();
+        if count == 0 {
+            return Err(CoreError::Protocol("策略分组没有可用节点".to_string()));
+        }
+        let start = self.next.fetch_add(1, Ordering::Relaxed) % count;
+        let mut last_error: Option<CoreError> = None;
+        for offset in 0..count {
+            let (name, outbound) = &self.members[(start + offset) % count];
+            match outbound.connect_tcp(target).await {
+                Ok(transport) => {
+                    tracing::debug!("负载均衡: 经节点「{name}」连接 {target}");
+                    return Ok(transport);
+                }
+                Err(e) => {
+                    tracing::debug!("负载均衡: 节点「{name}」失败: {e}");
+                    last_error = Some(e);
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| CoreError::Protocol("策略分组所有节点均失败".to_string())))
+    }
+
+    async fn dns_query(&self, server: &TargetAddr, query: &[u8]) -> v2rayn_core::Result<Bytes> {
+        let count = self.members.len();
+        if count == 0 {
+            return Err(CoreError::Protocol("策略分组没有可用节点".to_string()));
+        }
+        let start = self.next.fetch_add(1, Ordering::Relaxed) % count;
+        let mut last_error: Option<CoreError> = None;
+        for offset in 0..count {
+            let (_, outbound) = &self.members[(start + offset) % count];
+            match outbound.dns_query(server, query).await {
+                Ok(bytes) => return Ok(bytes),
+                Err(e) => last_error = Some(e),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| CoreError::Protocol("策略分组所有节点均失败".to_string())))
+    }
+}
+
+fn policy_candidates(nodes: &[Node], settings: &Settings) -> Vec<Node> {
+    let group = settings.policy_group.trim();
+    nodes
+        .iter()
+        .filter(|n| {
+            n.supported
+                && (group.is_empty() || n.source.as_deref() == Some(group))
+                && n.source.as_deref() != Some("clipboard")
+        })
+        .cloned()
+        .collect()
+}
+
+fn resolve_group_nodes(name: &str, nodes: &[Node], subscriptions: &[Subscription]) -> Option<Vec<Node>> {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower == "all" || name.trim() == "所有" {
+        return Some(nodes.iter().filter(|n| n.supported).cloned().collect());
+    }
+    let sub = subscriptions
+        .iter()
+        .find(|s| s.id == name.trim() || s.remarks.trim().to_ascii_lowercase() == lower)?;
+    Some(
+        nodes
+            .iter()
+            .filter(|n| n.supported && n.source.as_deref() == Some(sub.id.as_str()))
+            .cloned()
+            .collect(),
+    )
+}
+
+async fn auto_pick_node(
+    state: &AppState,
+    candidates: &[Node],
+    timeout: Duration,
+) -> Result<Node, String> {
+    {
+        let latency = state.latency.lock().unwrap_or_else(|e| e.into_inner());
+        let best = candidates
+            .iter()
+            .filter_map(|n| {
+                latency
+                    .get(&n.id)
+                    .and_then(|r| if r.ok { r.ms.map(|ms| (ms, n)) } else { None })
+            })
+            .min_by_key(|(ms, _)| *ms);
+        if let Some((ms, node)) = best {
+            tracing::info!("自动选择最快节点「{}」（已测延迟 {ms} ms）", node.name);
+            return Ok(node.clone());
+        }
+    }
+    tracing::info!(
+        "自动选择：{} 个候选节点尚无延迟数据，先做 Tcping 探测",
+        candidates.len()
+    );
+    let mut handles = Vec::new();
+    for node in candidates {
+        let node = node.clone();
+        handles.push(tokio::spawn(async move {
+            let result = tcping_node(&node, timeout).await;
+            (node, result)
+        }));
+    }
+    let mut best: Option<(u64, Node)> = None;
+    for handle in handles {
+        if let Ok((node, Ok(ms))) = handle.await {
+            if best.as_ref().map(|(b, _)| ms < *b).unwrap_or(true) {
+                best = Some((ms, node));
+            }
+        }
+    }
+    match best {
+        Some((ms, node)) => {
+            tracing::info!("自动选择最快节点「{}」（Tcping {ms} ms）", node.name);
+            Ok(node)
+        }
+        None => Err("自动选择失败：候选节点均不可达".to_string()),
+    }
+}
+
 struct PreparedOutbound {
     outbound: Arc<dyn Outbound>,
     relay: Option<ChainRelay>,
@@ -1752,10 +1975,9 @@ async fn prepare_node_outbound(
     prepare_node_outbound_with_geo(node, settings, None).await
 }
 
-async fn prepare_node_outbound_with_geo(
+async fn prepare_node_outbound_raw(
     node: &Node,
     settings: &Settings,
-    geo: Option<Arc<GeoRules>>,
 ) -> Result<PreparedOutbound, String> {
     if !node.supported {
         return Err(node
@@ -1853,36 +2075,76 @@ async fn prepare_node_outbound_with_geo(
             });
         }
     }
-    let routing_mode = if settings.routing_mode == ROUTING_MODE_BLACKLIST {
+    Ok(PreparedOutbound {
+        outbound: primary,
+        relay,
+        exclude_hosts,
+    })
+}
+
+fn routing_mode_of(settings: &Settings) -> &'static str {
+    if settings.routing_mode == ROUTING_MODE_BLACKLIST {
         ROUTING_MODE_BLACKLIST
     } else if settings.routing_mode == ROUTING_MODE_GLOBAL {
         ROUTING_MODE_GLOBAL
     } else {
         ROUTING_MODE_BYPASS
-    };
-    if settings.routing_enabled && routing_mode != ROUTING_MODE_GLOBAL {
-        let rules = parse_rules(&settings.routing_rules)?;
-        let default_action = if routing_mode == ROUTING_MODE_BLACKLIST {
-            RouteAction::Direct
-        } else {
-            RouteAction::Proxy
-        };
-        tracing::info!(
-            "已启用路由规则（{} 条，模式：{}，未命中走{}）",
-            rules.len(),
-            if routing_mode == ROUTING_MODE_BLACKLIST { "黑名单" } else { "绕过大陆" },
-            if default_action == RouteAction::Direct { "直连" } else { "代理" }
-        );
-        let mut routing = RoutingOutbound::new_with_default(rules, primary, default_action);
-        if let Some(geo) = geo {
-            routing = routing.with_geo(geo);
-        }
-        primary = Arc::new(routing);
     }
+}
+
+fn wrap_routing(
+    primary: Arc<dyn Outbound>,
+    settings: &Settings,
+    geo: Option<Arc<GeoRules>>,
+    groups: HashMap<String, Arc<dyn Outbound>>,
+    traffic: Option<Arc<TrafficStats>>,
+) -> Result<Arc<dyn Outbound>, String> {
+    let routing_mode = routing_mode_of(settings);
+    if !settings.routing_enabled || routing_mode == ROUTING_MODE_GLOBAL {
+        return Ok(primary);
+    }
+    let rules = parse_rules(&settings.routing_rules)?;
+    let default_action = if routing_mode == ROUTING_MODE_BLACKLIST {
+        RouteAction::Direct
+    } else {
+        RouteAction::Proxy
+    };
+    let group_count = rules
+        .iter()
+        .filter(|rule| matches!(rule.action, RouteAction::Group(_)))
+        .count();
+    tracing::info!(
+        "已启用路由规则（{} 条，模式：{}，未命中走{}）{}",
+        rules.len(),
+        if routing_mode == ROUTING_MODE_BLACKLIST { "黑名单" } else { "绕过大陆" },
+        if default_action == RouteAction::Direct { "直连" } else { "代理" },
+        if group_count > 0 {
+            format!("，含 {group_count} 条按分组路由规则")
+        } else {
+            String::new()
+        }
+    );
+    let mut routing = RoutingOutbound::new_with_default(rules, primary, default_action).with_groups(groups);
+    if let Some(geo) = geo {
+        routing = routing.with_geo(geo);
+    }
+    if let Some(traffic) = traffic {
+        routing = routing.with_direct_counter(traffic);
+    }
+    Ok(Arc::new(routing))
+}
+
+async fn prepare_node_outbound_with_geo(
+    node: &Node,
+    settings: &Settings,
+    geo: Option<Arc<GeoRules>>,
+) -> Result<PreparedOutbound, String> {
+    let prepared = prepare_node_outbound_raw(node, settings).await?;
+    let outbound = wrap_routing(prepared.outbound, settings, geo, HashMap::new(), None)?;
     Ok(PreparedOutbound {
-        outbound: primary,
-        relay,
-        exclude_hosts,
+        outbound,
+        relay: prepared.relay,
+        exclude_hosts: prepared.exclude_hosts,
     })
 }
 
@@ -2030,6 +2292,8 @@ async fn build_snapshot(state: &AppState) -> Snapshot {
         ruleset: state.ruleset_status(),
         subscriptions,
         routing_items,
+        traffic: state.traffic.view(),
+        node_traffic: state.traffic.node_views(),
     }
 }
 
@@ -2109,6 +2373,23 @@ async fn do_connect(
         (node, listen_port, http_port, socks_auth, settings)
     };
     let sys_proxy_mode = settings.sys_proxy_mode.clone();
+    let (all_nodes, all_subs) = {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        (store.nodes.clone(), store.subscriptions.clone())
+    };
+    let policy_mode = settings.policy_mode.trim().to_string();
+    let mut node = node;
+    if policy_mode == "auto" {
+        let candidates = policy_candidates(&all_nodes, &settings);
+        if candidates.is_empty() {
+            return Err("自动选择失败：策略分组内没有可用节点".to_string());
+        }
+        let timeout = Duration::from_secs(settings.test_timeout_secs.clamp(1, 60).min(3));
+        node = auto_pick_node(&state, &candidates, timeout).await.map_err(|e| {
+            tracing::error!("{e}");
+            e
+        })?;
+    }
     if !node.supported {
         let message = node
             .error
@@ -2118,21 +2399,121 @@ async fn do_connect(
         return Err(message);
     }
     let geo = geo_for_settings(&state, &settings).await;
-    let prepared = prepare_node_outbound_with_geo(&node, &settings, geo)
-        .await
-        .map_err(|e| {
-            tracing::error!("{e}");
-            e
-        })?;
-    let socks_outbound: Arc<dyn Outbound> = prepared.outbound.clone();
-    let http_outbound: Arc<dyn Outbound> = prepared.outbound.clone();
-    let relay = prepared.relay;
+    let mut exclude_hosts: Vec<String> = Vec::new();
+    let mut relay: Option<ChainRelay> = None;
+    let (primary, display_name, display_id): (Arc<dyn Outbound>, String, String) = if policy_mode == "balance" {
+        let candidates = policy_candidates(&all_nodes, &settings);
+        if candidates.is_empty() {
+            return Err("负载均衡失败：策略分组内没有可用节点".to_string());
+        }
+        let mut members: Vec<(String, Arc<dyn Outbound>)> = Vec::new();
+        for member in &candidates {
+            match prepare_node_outbound_raw(member, &settings).await {
+                Ok(prepared) => {
+                    exclude_hosts.extend(prepared.exclude_hosts.clone());
+                    if let Some(mut member_relay) = prepared.relay {
+                        if let Some(tx) = member_relay.shutdown.take() {
+                            let _ = tx.send(());
+                        }
+                        let _ = tokio::time::timeout(Duration::from_secs(1), &mut member_relay.task).await;
+                    }
+                    let counted: Arc<dyn Outbound> = Arc::new(CountingOutbound::new(
+                        prepared.outbound,
+                        state.traffic.clone(),
+                        Some(member.id.clone()),
+                        false,
+                    ));
+                    members.push((member.name.clone(), counted));
+                }
+                Err(e) => tracing::warn!("负载均衡: 跳过节点「{}」: {e}", member.name),
+            }
+        }
+        if members.is_empty() {
+            return Err("负载均衡失败：分组内节点均无法构建出站".to_string());
+        }
+        let names: Vec<String> = members.iter().map(|(name, _)| name.clone()).collect();
+        tracing::info!("已启用负载均衡（轮询 {} 个节点）: {}", members.len(), names.join(", "));
+        (
+            Arc::new(PolicyOutbound::new(members)) as Arc<dyn Outbound>,
+            format!("负载均衡({} 个节点)", names.len()),
+            node.id.clone(),
+        )
+    } else {
+        let prepared = prepare_node_outbound_raw(&node, &settings)
+            .await
+            .map_err(|e| {
+                tracing::error!("{e}");
+                e
+            })?;
+        exclude_hosts.extend(prepared.exclude_hosts);
+        relay = prepared.relay;
+        let counted: Arc<dyn Outbound> = Arc::new(CountingOutbound::new(
+            prepared.outbound,
+            state.traffic.clone(),
+            Some(node.id.clone()),
+            false,
+        ));
+        (counted, node.name.clone(), node.id.clone())
+    };
+    let mut groups: HashMap<String, Arc<dyn Outbound>> = HashMap::new();
+    if settings.routing_enabled && routing_mode_of(&settings) != ROUTING_MODE_GLOBAL {
+        if let Ok(rules) = parse_rules(&settings.routing_rules) {
+            let mut group_names: Vec<String> = Vec::new();
+            for rule in &rules {
+                if let RouteAction::Group(name) = &rule.action {
+                    if !group_names.contains(name) {
+                        group_names.push(name.clone());
+                    }
+                }
+            }
+            for name in group_names {
+                let Some(group_nodes) = resolve_group_nodes(&name, &all_nodes, &all_subs) else {
+                    tracing::warn!("路由分组「{name}」未找到对应的订阅分组");
+                    continue;
+                };
+                let mut members: Vec<(String, Arc<dyn Outbound>)> = Vec::new();
+                for member in &group_nodes {
+                    match prepare_node_outbound_raw(member, &settings).await {
+                        Ok(prepared) => {
+                            exclude_hosts.extend(prepared.exclude_hosts.clone());
+                            if let Some(mut member_relay) = prepared.relay {
+                                if let Some(tx) = member_relay.shutdown.take() {
+                                    let _ = tx.send(());
+                                }
+                                let _ = tokio::time::timeout(Duration::from_secs(1), &mut member_relay.task).await;
+                            }
+                            let counted: Arc<dyn Outbound> = Arc::new(CountingOutbound::new(
+                                prepared.outbound,
+                                state.traffic.clone(),
+                                Some(member.id.clone()),
+                                false,
+                            ));
+                            members.push((member.name.clone(), counted));
+                        }
+                        Err(e) => tracing::warn!("路由分组「{name}」跳过节点「{}」: {e}", member.name),
+                    }
+                }
+                if members.is_empty() {
+                    tracing::warn!("路由分组「{name}」没有可用节点，命中时将回退到活动节点");
+                    continue;
+                }
+                tracing::info!("已加载路由分组「{name}」（{} 个节点，轮询）", members.len());
+                groups.insert(name, Arc::new(PolicyOutbound::new(members)) as Arc<dyn Outbound>);
+            }
+        }
+    }
+    let outbound = wrap_routing(primary, &settings, geo, groups, Some(state.traffic.clone())).map_err(|e| {
+        tracing::error!("{e}");
+        e
+    })?;
+    let socks_outbound: Arc<dyn Outbound> = outbound.clone();
+    let http_outbound: Arc<dyn Outbound> = outbound.clone();
     let mut tun_stack: Option<tun::TunStack> = None;
     let mut tun_error: Option<String> = None;
     if settings.tun_enabled {
         match tun::start_platform_tun(
             socks_outbound.clone(),
-            prepared.exclude_hosts.clone(),
+            exclude_hosts.clone(),
             Some(state.resource_dir.clone()),
         )
         .await
@@ -2215,7 +2596,7 @@ async fn do_connect(
     let addr_text = format!("mixed://{addr}");
     tracing::info!(
         "已连接节点「{}」({} {}:{}, TLS={}, 认证={}), 本地混合入站监听 127.0.0.1:{}（SOCKS5 + HTTP）",
-        node.name,
+        display_name,
         node.protocol.to_uppercase(),
         node.server,
         node.port,
@@ -2258,8 +2639,8 @@ async fn do_connect(
         http_task,
         addr: addr_text,
         http_addr,
-        node_id: node.id.clone(),
-        node_name: node.name.clone(),
+        node_id: display_id,
+        node_name: display_name,
         relay,
         tun: tun_stack,
     });
@@ -2467,6 +2848,13 @@ async fn update_subscription_inner(
     };
     result.message = format!("订阅「{}」已更新：{}{suffix}", sub.remarks, result.message);
     tracing::info!("{}", result.message);
+    {
+        let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = store.subscriptions.iter_mut().find(|s| s.id == id) {
+            entry.last_update = now_ms();
+        }
+    }
+    state.save();
     Ok(result)
 }
 
@@ -2501,6 +2889,7 @@ async fn add_subscription(
         headers: String::new(),
         memo: String::new(),
         sub_type: String::new(),
+        last_update: 0,
     };
     {
         let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
@@ -3231,6 +3620,112 @@ async fn exit_app(app: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+async fn auto_update_tick(state: &AppState) {
+    let now = now_ms();
+    let due: Vec<(String, String)> = {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        store
+            .subscriptions
+            .iter()
+            .filter(|s| s.enabled && !s.url.trim().is_empty() && s.auto_update_interval > 0)
+            .filter(|s| {
+                now.saturating_sub(s.last_update) >= s.auto_update_interval as u64 * 60_000
+            })
+            .map(|s| (s.id.clone(), s.remarks.clone()))
+            .collect()
+    };
+    for (id, remarks) in due {
+        tracing::info!("订阅「{remarks}」到达自动更新间隔（分钟），开始更新");
+        match update_subscription_inner(state, &id).await {
+            Ok(result) => tracing::info!("{}", result.message),
+            Err(e) => {
+                tracing::warn!("订阅「{remarks}」自动更新失败: {e}");
+                let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = store.subscriptions.iter_mut().find(|s| s.id == id) {
+                    entry.last_update = now_ms();
+                }
+            }
+        }
+    }
+}
+
+fn decode_qr_bytes(bytes: &[u8]) -> Result<String, String> {
+    let img = image::load_from_memory(bytes).map_err(|e| format!("图片解码失败: {e}"))?;
+    let gray = img.to_luma8();
+    let (w, h) = gray.dimensions();
+    let mut prepared =
+        rqrr::PreparedImage::prepare_from_greyscale(w as usize, h as usize, |x, y| {
+            gray.get_pixel(x as u32, y as u32).0[0]
+        });
+    let grids = prepared.detect_grids();
+    if grids.is_empty() {
+        return Err("未在图片中识别到二维码".to_string());
+    }
+    let mut found: Vec<String> = Vec::new();
+    for grid in grids {
+        match grid.decode() {
+            Ok((_meta, content)) => {
+                if !content.trim().is_empty() {
+                    found.push(content);
+                }
+            }
+            Err(e) => return Err(format!("二维码解码失败: {e}")),
+        }
+    }
+    if found.is_empty() {
+        return Err("二维码内容为空".to_string());
+    }
+    Ok(found.join("\n"))
+}
+
+fn read_clipboard_image() -> Result<Vec<u8>, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let output = std::process::Command::new("xclip")
+            .args(["-selection", "clipboard", "-t", "image/png", "-o"])
+            .output()
+            .map_err(|e| format!("读取剪贴板图片失败: {e}"))?;
+        if !output.status.success() || output.stdout.is_empty() {
+            return Err("剪贴板中没有图片（可先截图或复制二维码图片）".to_string());
+        }
+        Ok(output.stdout)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let tmp = std::env::temp_dir().join(format!("v2rayn-qr-{}.png", now_ms()));
+        let script = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; $img=[System.Windows.Forms.Clipboard]::GetImage(); if($img){{ $img.Save('{}',[System.Drawing.Imaging.ImageFormat]::Png) }}",
+            tmp.display()
+        );
+        let output = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &script])
+            .output()
+            .map_err(|e| format!("读取剪贴板图片失败: {e}"))?;
+        if !output.status.success() {
+            return Err("读取剪贴板图片失败".to_string());
+        }
+        let bytes = fs::read(&tmp)
+            .map_err(|_| "剪贴板中没有图片（可先截图或复制二维码图片）".to_string())?;
+        let _ = fs::remove_file(&tmp);
+        Ok(bytes)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        Err("当前平台不支持读取剪贴板图片".to_string())
+    }
+}
+
+#[tauri::command]
+fn scan_qr_image(path: Option<String>) -> Result<String, String> {
+    let bytes = match path.as_deref().map(|p| p.trim()).filter(|p| !p.is_empty()) {
+        Some(p) => fs::read(p).map_err(|e| format!("读取图片失败: {e}"))?,
+        None => read_clipboard_image()?,
+    };
+    let text = decode_qr_bytes(&bytes)?;
+    tracing::info!("已从图片识别二维码内容（{} 字符）", text.chars().count());
+    Ok(text)
+}
+
 #[tauri::command]
 fn qr_svg(text: String) -> Result<String, String> {
     if text.trim().is_empty() {
@@ -3570,15 +4065,42 @@ async fn update_settings(
     };
     settings.system_proxy = settings.sys_proxy_mode == "set";
     settings.main_layout = match settings.main_layout.trim() {
-        "vertical" => "vertical".to_string(),
+        "horizontal" => "horizontal".to_string(),
         "tab" => "tab".to_string(),
-        _ => "horizontal".to_string(),
+        _ => "vertical".to_string(),
     };
+    settings.geoip_urls = settings.geoip_urls.trim().to_string();
+    settings.geosite_urls = settings.geosite_urls.trim().to_string();
+    for (label, text) in [("GeoIP", &settings.geoip_urls), ("GeoSite", &settings.geosite_urls)] {
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if !line.starts_with("http://") && !line.starts_with("https://") {
+                return Err(format!("{label} 自定义规则集地址需以 http:// 或 https:// 开头: {line}"));
+            }
+        }
+    }
+    settings.policy_mode = match settings.policy_mode.trim() {
+        "auto" => "auto".to_string(),
+        "balance" => "balance".to_string(),
+        "" | "off" => "off".to_string(),
+        other => return Err(format!("未知的节点选择策略: {other}（支持 off / auto / balance）")),
+    };
+    settings.policy_group = settings.policy_group.trim().to_string();
+    let log_to_file = settings.log_to_file;
     {
         let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         store.settings = settings;
     }
     state.save();
+    state.logs.set_dir(if log_to_file {
+        Some(state.data_dir.join("logs"))
+    } else {
+        None
+    });
+    state.traffic.flush();
     tracing::info!("设置已保存");
     Ok(build_snapshot(&state).await)
 }
@@ -4039,6 +4561,17 @@ pub fn run() {
                 platform_name()
             );
             app.manage(state);
+            {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(20)).await;
+                        let state = handle.state::<AppState>();
+                        auto_update_tick(&state).await;
+                        state.traffic.flush();
+                    }
+                });
+            }
             #[cfg(desktop)]
             {
                 if let Some(window) = app.get_webview_window("main") {
@@ -4109,7 +4642,8 @@ pub fn run() {
             check_update,
             open_data_dir,
             open_url,
-            set_sys_proxy_mode
+            set_sys_proxy_mode,
+            scan_qr_image
         ])
         .build(tauri::generate_context!())
         .expect("error while building v2rayN Rust application");
@@ -4120,6 +4654,7 @@ pub fn run() {
                     stop_conn(&state).await;
                 });
                 clear_system_proxy(&state);
+                state.traffic.flush();
             }
         }
     });

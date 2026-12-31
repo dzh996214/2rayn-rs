@@ -4,6 +4,7 @@ import {
   copyText,
   configTypeLabel,
   errorText,
+  humanBytes,
   Snapshot,
   NodeInfo,
 } from "./api";
@@ -22,20 +23,20 @@ interface ColumnDef {
 }
 
 const COLUMNS: ColumnDef[] = [
-  { key: "configType", label: "类型", width: 130, filterable: true, sortable: true },
-  { key: "remarks", label: "别名", width: 260, filterable: true, sortable: true },
+  { key: "configType", label: "类型", width: 110, filterable: true, sortable: true },
+  { key: "remarks", label: "别名", width: 240, filterable: true, sortable: true },
   { key: "address", label: "地址", width: 140, filterable: true, sortable: true },
   { key: "port", label: "端口", width: 60, sortable: true },
-  { key: "network", label: "传输协议", width: 130, filterable: true, sortable: true },
-  { key: "streamSecurity", label: "TLS", width: 110, filterable: true, sortable: true },
-  { key: "subRemarks", label: "订阅分组", width: 130, filterable: true, sortable: true },
-  { key: "delay", label: "延迟 (ms)", width: 100, sortable: true, align: "right" },
-  { key: "speed", label: "速度 (MB/s)", width: 100 },
-  { key: "ipInfo", label: "IP 信息", width: 180 },
-  { key: "todayUp", label: "今日上传", width: 100 },
-  { key: "todayDown", label: "今日下载", width: 100 },
-  { key: "totalUp", label: "总上传", width: 100 },
-  { key: "totalDown", label: "总下载", width: 100 },
+  { key: "network", label: "传输协议", width: 110, filterable: true, sortable: true },
+  { key: "streamSecurity", label: "TLS", width: 90, filterable: true, sortable: true },
+  { key: "subRemarks", label: "订阅分组", width: 110, filterable: true, sortable: true },
+  { key: "delay", label: "延迟 (ms)", width: 90, sortable: true, align: "right" },
+  { key: "speed", label: "速度 (MB/s)", width: 90 },
+  { key: "ipInfo", label: "IP 信息", width: 150 },
+  { key: "todayUp", label: "今日上传", width: 90 },
+  { key: "todayDown", label: "今日下载", width: 90 },
+  { key: "totalUp", label: "总上传", width: 90 },
+  { key: "totalDown", label: "总下载", width: 90 },
 ];
 
 interface Row {
@@ -54,6 +55,10 @@ interface Row {
   testing: boolean;
   speedVal: string;
   ipInfo: string;
+  todayUp: string;
+  todayDown: string;
+  totalUp: string;
+  totalDown: string;
 }
 
 function buildRow(
@@ -62,6 +67,7 @@ function buildRow(
   subNames: Map<string, string>,
 ): Row {
   const lat = snap.latency[node.id];
+  const traffic = snap.node_traffic[node.id];
   const testing = snap.testing.includes(node.id);
   const delayFailed = !!lat && (!lat.ok || lat.ms == null || lat.ms === 0);
   const delay = lat && !delayFailed ? lat.ms ?? null : lat ? -1 : null;
@@ -82,6 +88,10 @@ function buildRow(
     testing,
     speedVal: "",
     ipInfo: node.preferred_ip ? `${node.preferred_ip}` : "",
+    todayUp: humanBytes(traffic?.today_up ?? 0),
+    todayDown: humanBytes(traffic?.today_down ?? 0),
+    totalUp: humanBytes(traffic?.up_total ?? 0),
+    totalDown: humanBytes(traffic?.down_total ?? 0),
   };
 }
 
@@ -653,6 +663,14 @@ export function ProfilesView({
     void testRealPing(visibleRows.map((r) => r.node.id));
   };
 
+  const testAllVisibleTcping = () => {
+    if (visibleRows.length === 0) return;
+    void run(async () => {
+      const count = await api.testTcping(visibleRows.map((r) => r.node.id));
+      toast("info", `开始 Tcping 测试 ${count} 个节点`);
+    });
+  };
+
   const gridCols = COLUMNS.map((c) => colWidths[c.key] ?? c.width);
   const totalWidth = 48 + gridCols.reduce((s, w) => s + w, 0);
 
@@ -746,8 +764,8 @@ export function ProfilesView({
         <button
           type="button"
           className="icon-btn"
-          title="一键多线程测试延迟和速度 (Ctrl+E)"
-          onClick={testAllVisible}
+          title="一键多线程 Tcping 测试延迟 (Ctrl+E)"
+          onClick={testAllVisibleTcping}
         >
           <Icon name="building_ping" />
         </button>
@@ -844,10 +862,10 @@ export function ProfilesView({
                 </td>
                 <td>{row.speedVal}</td>
                 <td title={row.ipInfo}>{row.ipInfo}</td>
-                <td />
-                <td />
-                <td />
-                <td />
+                <td className="num">{row.todayUp}</td>
+                <td className="num">{row.todayDown}</td>
+                <td className="num">{row.totalUp}</td>
+                <td className="num">{row.totalDown}</td>
               </tr>
             ))}
           </tbody>

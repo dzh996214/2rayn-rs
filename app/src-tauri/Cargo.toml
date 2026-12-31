@@ -2,7 +2,7 @@
 
 [package]
 name = "v2rayn-app"
-version = "0.12.0"
+version = "0.13.0"
 description = "v2rayN Rust client"
 authors = ["v2rayN Rust contributors"]
 edition = "2021"
@@ -34,6 +34,8 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 regex = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+rqrr = "0.12"
 
 [target.'cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))'.dependencies]
 tauri = { version = "2", features = ["tray-icon"] }

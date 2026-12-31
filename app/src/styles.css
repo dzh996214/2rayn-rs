@@ -616,6 +616,17 @@ select.tbx {
 .grid td.delay {
   text-align: right;
   padding-right: 10px;
+  font-variant-numeric: tabular-nums;
+}
+.grid td.num {
+  text-align: right;
+  padding-right: 10px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-1);
+}
+.grid tbody tr.selected td.rownum {
+  background: var(--primary-light);
+  color: var(--primary);
 }
 .th-inner {
   display: flex;

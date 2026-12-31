@@ -8,11 +8,19 @@
 - **协议与传输**：VLESS / Trojan / Shadowsocks（`aes-128-gcm` / `aes-256-gcm`，含 `vless://…&enc=` 形式）over WebSocket（含 early data）/ XHTTP（stream-one）/ gRPC；ECH（`ech=SNI+DoH`，连接/测速前经 `ProxyOutbound::prepare_ech()` 解析 ECHConfigList；也支持 `ech_config=<base64 ECHConfigList>`、Clash `ech-opts.config`、sing-box `tls.ech.config` 直接携带 ECHConfigList）；TLS 跳过证书校验（`allowInsecure=1`、Clash/Surge `skip-cert-verify`、sing-box `tls.insecure`）。
 - **界面（1:1 复刻 v2rayN 8.x 主窗口，参照 2dust/v2rayN Avalonia 源码与 Semi.Avalonia 主题）**：
   - **顶部菜单栏**：「配置项」（从剪贴板导入分享链接 Ctrl+V、扫描图片中的二维码、添加自定义配置、添加策略组、添加链式代理、添加自定义出站、添加 [VMess]/[VLESS]/[Shadowsocks]/[Trojan] 等各协议入口）、「订阅分组」（订阅分组设置、更新全部订阅(不通过代理/通过代理)、更新当前订阅、订阅更新工作流）、「设置」（参数设置、路由设置、DNS 设置）、「帮助」（检查更新、V2rayN / V2rayN Rust / Xray / Sing box / Mihomo 链接）、「重启服务」「推广」「退出」（退出前确认）；最右侧竖三点打开主题面板（主题 跟随系统/浅色/深色、字体大小 12–16、语言 简体中文）。
-  - **主区**：左侧节点列表 + 右侧信息（日志）面板，中间可拖拽分隔条；布局支持 水平 / 垂直 / 标签页（参数设置 → 主界面布局）。
+  - **主区**：默认上下布局——节点列表在上、信息（日志）面板在下，中间可拖拽分隔条（与 v2rayN 一致）；参数设置 → 主界面布局可切换 垂直（默认）/ 水平 / 标签页。
   - **节点列表**：顶部订阅分组 chips（「所有」+ 各订阅分组名，当前分组带编辑/添加图标，右键菜单 编辑/添加/删除/更新）；工具栏 编辑、添加、过滤器（回车执行）、自动调整列宽、一键测试真连接延迟、一键多线程测试延迟和速度。DataGrid 列：序号、类型、别名（活动红 tag、⚠ 不支持协议标记）、地址、端口、传输协议、TLS、订阅分组、延迟(ms)（失败红色 / ≤500ms 绿色 / 其余棕红）、速度(MB/s)、IP 信息、今日上传/下载、总上传/下载；表头吸顶、列排序、类型/别名/地址/传输协议/TLS/订阅分组 6 列带漏斗多选筛选（含计数）；支持 Ctrl/Shift 多选、双击（参数设置 `double_click_activate` 可切换为编辑）、Enter 设为活动、Delete 移除、T 上移至顶 / U 上移 / D 下移 / B 下移至底、Ctrl+A 全选、Ctrl+C 复制、Ctrl+D 编辑、Ctrl+F 过滤器、Ctrl+O 导出、Ctrl+R / Ctrl+E 测速；右键菜单与 v2rayN 一致：设为活动、编辑、克隆所选、移除所选、移除重复、移除不安全的配置、按测试结果移除无效、测试延迟 Tcping、测试真连接延迟、测试速度、测试 UDP 延迟、按测试结果排序、移至订阅分组 ▸、移至上下 ▸、全选、分享（二维码）、导出 ▸（复制分享链接 / 复制配置 / 导出配置到文件）、一键生成策略组。
   - **信息面板**：正则过滤器、复制、清除、自动刷新、自动滚动到末尾开关；日志格式 `YYYY-MM-DD HH:mm:ss.SSS0 - LEVEL message`；右键 全选/复制/复制所有/清除所有。
   - **底部状态栏**：本地混合入站 `本地:[mixed:10808,10809]` / `局域网:none`、启用 Tun 开关、系统代理下拉（清除/自动配置/不改变，Windows 额外含 PAC）、路由下拉（绕过大陆(Whitelist) / 黑名单(Blacklist) / 全局(Global)，切换自动套用对应预设并重连）、活动服务器摘要 + 延迟行（测试中… / 当前延迟 / 测试失败）、proxy/direct 实时速率占位。
   - **对话框**：参数设置（基础设置 / v2rayN 设置 / 测速设置 / 系统代理设置 / Tun 模式设置 / Core 类型设置 / 高级设置）、路由设置（路由规则 / 规则列表，规则编辑、追加预设、规则集状态与更新、解析预览）、DNS 设置（DoH 开关/服务器/测试）、添加/编辑服务器（配置项 / 传输层安全 (TLS) / 传输协议 (network) 三页，VLESS/Trojan/Shadowsocks + ws/xhttp/grpc，解析与构造分享链接）、订阅分组设置（添加/删除/编辑/分享/关闭 + 表格）与订阅编辑（别名、可选地址、启用更新、自动更新间隔、别名正则过滤、User Agent、备注备忘等）、二维码分享、检查更新（GitHub Releases 最新版比对与更新日志）。
+- **节点选择策略 / 按分组路由**（v0.13.0）：
+  - 参数设置 → 测速设置：`节点选择策略`（不启用 / 自动选择最快节点 / 负载均衡轮询）与 `策略分组`（所有节点或某个订阅分组）。自动选择在连接时取延迟最低的节点（无延迟数据时先做 Tcping 探测）；负载均衡构建 `PolicyOutbound` 在每个连接上轮询分组内节点，失败自动换下一个并逐个计数流量。
+  - 路由规则动作新增 `group:<订阅分组名或 id>`（也支持 `group:all` / `group:所有`）：命中后经该分组的节点轮询转发（`PolicyOutbound`），分组不存在或没有可用节点时回退到活动节点；连接时日志显示「已加载路由分组「X」（N 个节点，轮询）」。
+- **流量统计与实时速率**（v0.13.0）：`src-tauri/src/traffic.rs` 的 `CountingOutbound` 包装出站并逐字节统计上传/下载（节点出站记 proxy 与按节点统计，路由直连记 direct）；`traffic.json` 持久化今日/总流量（跨天自动清零今日）；状态栏显示 `proxy : X/s↑ | Y/s↓` 与 `direct : X/s↑ | Y/s↓` 实时速率，节点表「今日上传 / 今日下载 / 总上传 / 总下载」显示每节点流量。
+- **订阅定时自动更新**（v0.13.0）：`Subscription` 增 `last_update`；后台任务每 20 秒检查一次启用的订阅，`auto_update_interval`（分钟）到点自动拉取并记录日志（失败也记 WARN 并等到下个间隔再试）；订阅编辑里可直接设置间隔。
+- **二维码扫描**（v0.13.0）：`scan_qr_image` 用 `image` + `rqrr` 解码图片中的二维码，不传路径时读取剪贴板图片（Linux `xclip -t image/png -o`、Windows PowerShell `Get-Clipboard -Format Image`）；「配置项 → 扫描图片中的二维码」识别后自动导入其中的分享链接。
+- **自定义规则集 URL**（v0.13.0）：设置项 `geoip_urls` / `geosite_urls`（每行一个 http(s) 地址）优先于内置源，在路由设置底部「自定义规则集地址（可选）」编辑；「更新规则集」按新地址下载、校验后写入本地缓存。
+- **日志落盘**（v0.13.0）：参数设置 → 基础设置「启用日志存到文件」按天写入应用数据目录 `logs/YYYY-MM-DD.log`（`YYYY-MM-DD HH:MM:SS.mmm - LEVEL message`），界面仍保留最近 400 条。
 - **混合入站**：`listen_port`（默认 10808）与可选第二个本地监听 `http_port`（默认 10809）均为 SOCKS5 + HTTP 混合端口（按首字节 0x05 自动区分 SOCKS5 与 HTTP），分别记为 `mixed://…`；Windows 系统代理按 `sys_proxy_mode`（set / clear / nothing / pac）写入或清除。
 - **节点延迟测试**：经节点建立隧道并请求可配置的 HTTP 测速地址，记录毫秒耗时；支持单节点测速与「全部测速」，并发 6，超时 1-60 秒可配；XHTTP/gRPC/SS/ECH 节点同样可测。
 - **连接开关**：启动本地 SOCKS5 入站（默认 `127.0.0.1:10808`，可选 RFC 1929 用户名/密码认证）与 HTTP 代理入站（默认 `127.0.0.1:10809`，支持 CONNECT 隧道与普通 HTTP 转发，端口填 0 关闭），经 VLESS/Trojan over WebSocket + TLS 转发；状态栏实时显示端口与监听状态。
@@ -36,7 +44,7 @@
 ## 目录
 
 - `src/` — React + TS 前端（Vite）：`App.tsx`（顶部菜单栏、主题面板、布局、对话框调度、自动连接）、`ProfilesView.tsx`（分组 chips、工具栏、DataGrid、列筛选、右键菜单与快捷键）、`MsgView.tsx`（信息面板）、`StatusBar.tsx`（状态栏）、`dialogs.tsx`（添加/编辑服务器、订阅分组设置与编辑、二维码、检查更新、确认/提示、DNS 设置）、`settingDialogs.tsx`（参数设置、路由设置）、`presets.ts`（路由预设）、`ui.tsx`（Icon/Switch/Combo/PopupMenu/Dialog）、`icons.ts`（Semi.Avalonia FillIcons 与 v2rayN building_* 图标路径，来源已在文件头注明）、`api.ts`、`styles.css`（Semi.Avalonia 浅色/深色变量）
-- `src-tauri/` — Rust 后端与 Tauri 配置（`src/lib.rs` 命令与状态、`src/http_inbound.rs` HTTP 代理入站、`src/routing.rs` 路由规则解析与 `RoutingOutbound`、`src/tun/` TUN 协议栈与平台设备（`mod.rs` 通用协议栈、`win.rs` Wintun、`linux.rs` 本地验证用 TUN）、`tests/http_inbound.rs` 与 `tests/tun_linux.rs` 集成测试），命令：`get_snapshot` / `import_links` / `import_clipboard` / `add_subscription` / `edit_subscription` / `update_subscription` / `update_all_subscriptions` / `remove_subscription` / `import_clipboard` / `remove_nodes` / `remove_node` / `update_node` / `clone_node` / `move_node` / `move_node_to_sub` / `remove_duplicate_nodes` / `remove_insecure_nodes` / `remove_invalid_nodes` / `sort_nodes_by_delay` / `select_node` / `connect` / `disconnect` / `update_settings` / `set_sys_proxy_mode` / `test_nodes` / `test_tcping` / `clear_latency` / `get_autostart` / `set_autostart` / `clear_logs` / `parse_preferred_ips` / `set_node_preferred_ip` / `test_doh` / `update_rulesets` / `preview_routing_rules` / `export_node_config` / `export_node_config_to_file` / `export_links_base64` / `qr_svg` / `check_update` / `open_data_dir` / `open_url` / `exit_app`
+- `src-tauri/` — Rust 后端与 Tauri 配置（`src/lib.rs` 命令与状态、`src/traffic.rs` 流量统计与计数出站、`src/http_inbound.rs` 混合入站、`src/routing.rs` 路由规则解析与 `RoutingOutbound`、`src/tun/` TUN 协议栈与平台设备（`mod.rs` 通用协议栈、`win.rs` Wintun、`linux.rs` 本地验证用 TUN）、`tests/http_inbound.rs` 与 `tests/tun_linux.rs` 集成测试），命令：`get_snapshot` / `import_links` / `import_clipboard` / `add_subscription` / `edit_subscription` / `update_subscription` / `update_all_subscriptions` / `remove_subscription` / `import_clipboard` / `remove_nodes` / `remove_node` / `update_node` / `clone_node` / `move_node` / `move_node_to_sub` / `remove_duplicate_nodes` / `remove_insecure_nodes` / `remove_invalid_nodes` / `sort_nodes_by_delay` / `select_node` / `connect` / `disconnect` / `update_settings` / `set_sys_proxy_mode` / `test_nodes` / `test_tcping` / `clear_latency` / `get_autostart` / `set_autostart` / `clear_logs` / `parse_preferred_ips` / `set_node_preferred_ip` / `test_doh` / `update_rulesets` / `preview_routing_rules` / `export_node_config` / `export_node_config_to_file` / `export_links_base64` / `qr_svg` / `scan_qr_image` / `check_update` / `open_data_dir` / `open_url` / `exit_app`
 - `tun-probe/` — 在非 Windows 主机上对 `src-tauri/src/tun/win.rs` 做 `cargo check --target x86_64-pc-windows-msvc` 的类型检查用探针工程（stub core）
 - `ios-tunnel/` — iOS NetworkExtension（NEPacketTunnelProvider）参考实现与接入说明（未接入未签名流水线）
 - `src-tauri/gen/android/app/src/main/java/com/v2rayn/rs/` — `MainActivity.kt`、`V2rayVpnService.kt`、`VpnPlugin.kt`、`VpnBridge.kt`
@@ -45,7 +53,7 @@
 
 ## 尚未在 UI 暴露 / 未实现的能力
 
-- v2rayN 8.x 界面中**保留位置但禁用**（带 title/说明）的项：添加 [VMess]/[Hysteria2]/[WireGuard]/[MASQUE]/[SOCKS]/[HTTP]/[TUIC]/[Anytls]/[NaiveProxy]（核心未实现）、添加策略组 / 添加链式代理 / 添加自定义出站 / 一键生成策略组、扫描图片中的二维码、订阅更新工作流与「通过代理更新」订阅、订阅转换目标类型、预解析节点域名、HTTP 请求头、全局热键、管理员重启、区域预置、完整配置模板、备份还原、测试速度、测试 UDP 延迟、测试策略组、内部分享链接；日志不落盘、流量探测、局域网监听、认证用户名/密码当前仅展示（未生效）；「开启 UDP」当前始终开启；速度列与状态栏 proxy/direct 速率为占位（未实现流量统计）；订阅「自动更新间隔」仅保存，未做定时更新；系统代理下拉的 PAC 模式与 Linux/macOS 系统代理未实现（仅 Windows set/clear 生效）。
+- v2rayN 8.x 界面中**保留位置但禁用**（带 title/说明）的项：添加 [VMess]/[Hysteria2]/[WireGuard]/[MASQUE]/[SOCKS]/[HTTP]/[TUIC]/[Anytls]/[NaiveProxy]（核心未实现）、添加策略组 / 添加链式代理 / 添加自定义出站 / 一键生成策略组、订阅更新工作流与「通过代理更新」订阅、订阅转换目标类型、预解析节点域名、HTTP 请求头、全局热键、管理员重启、区域预置、完整配置模板、备份还原、测试速度（速度列占位）、测试 UDP 延迟、测试策略组、内部分享链接、扫描屏幕二维码（仅 Windows 菜单项）；流量探测、局域网监听、认证用户名/密码当前仅展示（未生效）；「开启 UDP」当前始终开启；系统代理下拉的 PAC 模式与 Linux/macOS 系统代理未实现（仅 Windows set/clear 生效）；策略组/负载均衡为应用层轮询实现，无健康检查与按延迟加权。
 - iOS TUN（NetworkExtension）尚未接入：未签名 IPA 无法加载 App Extension，需要 Apple 开发者签名 entitlements + 单独的 `NEPacketTunnelProvider` 扩展 target + App Group 共享配置；接入点与参考实现见 `ios-tunnel/`。当前 iOS 端可使用本地 SOCKS5 / HTTP 入站代理。
 - Windows / Linux / Android 的 TUN 仅接管 IPv4 TCP 与 UDP 53（其它 UDP 与 IPv6 不经过 TUN）；Android VpnService 路径未在真机/模拟器上运行验证（本机无 Android 环境），已通过编译、manifest 声明与 JNI 符号校验；Windows TUN 未在真实 Windows 运行验证；Linux TUN 已在本机以 root 用真实 `/dev/net/tun` + 默认路由接管验证（见 `tests/tun_linux.rs`）。
 - 出站链式的「前置代理」作用于连接节点服务器；核心 `ProxyOutbound` 不接受自定义拨号器，因此应用层用本地 TCP 中继（127.0.0.1 临时端口）+ 保持 SNI/Host 的方式实现；`turn://` / `sstp://` 链式不在支持范围（用户已确认不做）。
@@ -69,7 +77,8 @@ cd tun-probe && cargo check --target x86_64-pc-windows-msvc   # Windows Wintun �
 | 平台 | Runner | 产物 |
 | --- | --- | --- |
 | Windows x64 | windows-latest | NSIS `*-setup.exe` + `*.msi` |
-| Android arm64 | ubuntu-latest | 可安装 APK（debug keystore 签名） |
-| iOS arm64 | macos-15-intel | 未签名 IPA（需自行签名后侧载） |
+| Linux x64 | ubuntu-22.04 | `.deb`、`.rpm`、`.AppImage` |
+| Android arm64（可选） | ubuntu-latest | 可安装 APK（debug keystore 签名） |
+| iOS arm64（可选） | macos-15-intel | 未签名 IPA（需自行签名后侧载） |
 
-tag `v*` 时自动创建 GitHub Release 并上传三端产物。
+默认只构建 Windows + Linux；Android / iOS job 仅在手动触发 `workflow_dispatch` 且勾选 `build_mobile` 时运行（代码保持三端兼容）。tag `v*` 时自动创建 GitHub Release 并上传产物。

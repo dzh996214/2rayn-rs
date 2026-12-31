@@ -470,6 +470,7 @@ export function SubEditDialog({
         headers: sub?.headers ?? "",
         memo: memo.trim(),
         sub_type: subType,
+        last_update: sub?.last_update ?? 0,
       };
       if (sub) {
         await api.editSubscription(payload);
@@ -521,7 +522,7 @@ export function SubEditDialog({
       </FormRow>
       <FormRow label="自动更新间隔 (分钟)">
         <input className="tbx" value={interval} onChange={(e) => setIntervalMin(e.target.value)} style={{ maxWidth: 140 }} />
-        <span className="muted small">0 表示不自动更新（当前版本仅手动更新）</span>
+        <span className="muted small">分钟；到点自动更新（每 20 秒检查一次），0 表示不自动更新</span>
       </FormRow>
       <FormRow label="别名正则过滤" hint="仅保留别名匹配该正则的节点，留空不过滤">
         <input className="tbx" value={aliasFilter} onChange={(e) => setAliasFilter(e.target.value)} placeholder="如 香港|HK" />

@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { api, errorText, nodeSummary, Snapshot } from "./api";
+import { api, errorText, humanBytes, nodeSummary, Snapshot } from "./api";
 import { Combo, ComboOption, Switch } from "./ui";
 import { ROUTING_PRESET_BLACKLIST, ROUTING_PRESET_BYPASS } from "./presets";
 
@@ -144,8 +144,12 @@ export function StatusBar({
         </div>
       </div>
       <div className="sb-speed">
-        <div className="sb-line">proxy : 0B/s↑ | 0B/s↓</div>
-        <div className="sb-line">direct : 0B/s↑ | 0B/s↓</div>
+        <div className="sb-line" title={`今日上传 ${humanBytes(snap.traffic.today_up)} / 下载 ${humanBytes(snap.traffic.today_down)}`}>
+          proxy : {humanBytes(snap.traffic.proxy_speed_up)}/s↑ | {humanBytes(snap.traffic.proxy_speed_down)}/s↓
+        </div>
+        <div className="sb-line">
+          direct : {humanBytes(snap.traffic.direct_speed_up)}/s↑ | {humanBytes(snap.traffic.direct_speed_down)}/s↓
+        </div>
       </div>
     </div>
   );

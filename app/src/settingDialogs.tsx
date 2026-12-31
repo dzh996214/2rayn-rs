@@ -45,6 +45,8 @@ export function RoutingSettingDialog({
   const [enabled, setEnabled] = useState(snap.settings.routing_enabled);
   const [mode, setMode] = useState(snap.settings.routing_mode);
   const [rules, setRules] = useState(snap.settings.routing_rules);
+  const [geoipUrls, setGeoipUrls] = useState(snap.settings.geoip_urls);
+  const [geositeUrls, setGeositeUrls] = useState(snap.settings.geosite_urls);
   const [parsed, setParsed] = useState<RouteRuleView[]>(snap.routing_rules_parsed);
   const [parseError, setParseError] = useState(snap.routing_error ?? "");
   const [tab, setTab] = useState<"rules" | "list">("rules");
@@ -108,6 +110,8 @@ export function RoutingSettingDialog({
         routing_enabled: enabled,
         routing_mode: mode,
         routing_rules: rules.trim(),
+        geoip_urls: geoipUrls.trim(),
+        geosite_urls: geositeUrls.trim(),
       });
       if (snap.connected) {
         await api.connect(snap.selected_id ?? undefined);
@@ -136,7 +140,8 @@ export function RoutingSettingDialog({
     }
   };
 
-  const actionLabel = (a: string) => (a === "direct" ? "直连" : a === "proxy" ? "代理" : a === "block" ? "阻止" : a);
+  const actionLabel = (a: string) =>
+    a === "direct" ? "直连" : a === "proxy" ? "代理" : a === "block" ? "阻止" : a.startsWith("group:") ? `分组:${a.slice(6)}` : a;
 
   return (
     <Dialog
@@ -206,7 +211,46 @@ export function RoutingSettingDialog({
             <RulesetBadge snap={snap} onUpdate={() => void updateRulesets()} updating={updating} />
             {snap.ruleset.warning && <div className="notice" style={{ marginTop: 8, marginBottom: 0 }}>{snap.ruleset.warning}</div>}
             <div className="muted small" style={{ marginTop: 8 }}>
-              语法：domain:example.com,direct（后缀，含子域）、full:www.example.com,proxy（完全匹配）、keyword:ads,block（包含）、ip:1.2.3.4 或 CIDR、geoip:cn / geosite:gfw（规则集代码）；动作：direct / proxy / block；# 开头为注释。
+              语法：domain:example.com,direct（后缀，含子域）、full:www.example.com,proxy（完全匹配）、keyword:ads,block（包含）、ip:1.2.3.4 或 CIDR、geoip:cn / geosite:gfw（规则集代码）；动作：direct（直连）/ proxy（活动节点）/ block（阻止）/ group:&lt;订阅分组名&gt;（按分组节点轮询路由）；# 开头为注释。
+            </div>
+            <div className="muted small" style={{ marginTop: 4 }}>
+              按分组路由示例：domain:example.com,group:香港节点（分组名或 id，轮询该订阅下的节点；分组不存在时回退到活动节点）。
+            </div>
+          </div>
+          <div className="card">
+            <div className="card-title">自定义规则集地址（可选）</div>
+            <div className="row" style={{ alignItems: "flex-start", gap: 12 }}>
+              <div style={{ flex: 1 }}>
+                <div className="muted small" style={{ marginBottom: 4 }}>
+                  GeoIP 下载地址（每行一个，优先于内置源；留空用默认）
+                </div>
+                <textarea
+                  className="tbx mono"
+                  style={{ width: "100%" }}
+                  rows={3}
+                  value={geoipUrls}
+                  onChange={(e) => setGeoipUrls(e.target.value)}
+                  placeholder="https://example.com/geoip.dat"
+                  spellCheck={false}
+                />
+              </div>
+              <div style={{ flex: 1 }}>
+                <div className="muted small" style={{ marginBottom: 4 }}>
+                  GeoSite 下载地址（每行一个，优先于内置源；留空用默认）
+                </div>
+                <textarea
+                  className="tbx mono"
+                  style={{ width: "100%" }}
+                  rows={3}
+                  value={geositeUrls}
+                  onChange={(e) => setGeositeUrls(e.target.value)}
+                  placeholder="https://example.com/geosite.dat"
+                  spellCheck={false}
+                />
+              </div>
+            </div>
+            <div className="muted small" style={{ marginTop: 6 }}>
+              规则集文件为 v2ray 格式的 geoip.dat / geosite.dat；修改地址后点击「更新规则集」按新地址重新下载并校验（下载成功后写入本地缓存）。
             </div>
           </div>
         </>
@@ -427,10 +471,14 @@ export function OptionSettingDialog({
               placeholder="留空表示无认证"
             />
           </Row>
-          <Row label="启用日志存到文件">
+          <Row label="启用日志存到文件" hint="按天写入应用数据目录 logs/YYYY-MM-DD.log；界面仍保留最近 400 条">
             <label className="checkbox">
-              <input type="checkbox" checked={false} readOnly disabled />
-              <span>当前版本日志仅保存在内存中（最多 400 条）</span>
+              <input
+                type="checkbox"
+                checked={draft.log_to_file}
+                onChange={(e) => set("log_to_file", e.target.checked)}
+              />
+              <span>日志写入 logs 目录</span>
             </label>
           </Row>
           <Row label="日志等级">
@@ -450,16 +498,16 @@ export function OptionSettingDialog({
               <span>开机自动启动</span>
             </label>
           </Row>
-          <Row label="启用流量统计 (需重启)">
+          <Row label="启用流量统计">
             <label className="checkbox">
-              <input type="checkbox" checked={false} readOnly disabled />
-              <span>当前版本不支持流量统计</span>
+              <input type="checkbox" checked readOnly />
+              <span>已启用：节点表显示今日/总上传下载，状态栏显示 proxy/direct 实时速率</span>
             </label>
           </Row>
-          <Row label="显示实时速度 (需重启)">
+          <Row label="显示实时速度">
             <label className="checkbox">
-              <input type="checkbox" checked={false} readOnly disabled />
-              <span>当前版本状态栏显示占位速度</span>
+              <input type="checkbox" checked readOnly />
+              <span>已启用</span>
             </label>
           </Row>
           <Row label="启动后隐藏窗口">
@@ -499,6 +547,32 @@ export function OptionSettingDialog({
 
       {tab === "speed" && (
         <>
+          <Row
+            label="节点选择策略"
+            hint="自动选择：连接时选延迟最低的节点（无延迟数据时先 Tcping 探测）；负载均衡：每个连接在分组内轮询，失败自动换下一个"
+          >
+            <Combo
+              value={draft.policy_mode || "off"}
+              options={[
+                { value: "off", label: "不启用（使用活动节点）" },
+                { value: "auto", label: "自动选择最快节点" },
+                { value: "balance", label: "负载均衡（轮询）" },
+              ]}
+              onChange={(v) => set("policy_mode", v)}
+              width={240}
+            />
+          </Row>
+          <Row label="策略分组" hint="参与自动选择 / 负载均衡的节点范围">
+            <Combo
+              value={draft.policy_group || ""}
+              options={[
+                { value: "", label: "所有节点" },
+                ...snap.subscriptions.map((sub) => ({ value: sub.id, label: sub.remarks })),
+              ]}
+              onChange={(v) => set("policy_group", v)}
+              width={240}
+            />
+          </Row>
           <Row label="多线程测试时的并发数量">
             <input className="tbx" value="6" disabled style={{ maxWidth: 100 }} />
           </Row>
