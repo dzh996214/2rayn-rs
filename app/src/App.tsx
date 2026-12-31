@@ -104,7 +104,7 @@ export default function App() {
   const connected = snap?.connected ?? false;
   const selectedNode = snap?.nodes.find((n) => n.id === snap?.selected_id) ?? null;
   const canConnect = !!selectedNode?.supported;
-  const listenAddr = snap?.listen_addr ?? `socks5://127.0.0.1:${snap?.settings.listen_port ?? 1080}`;
+  const listenAddr = snap?.listen_addr ?? `socks5://127.0.0.1:${snap?.settings.listen_port ?? 10808}`;
   const authOn = !!snap?.settings.socks_username;
 
   return (
@@ -255,7 +255,7 @@ export default function App() {
           v2rayN Rust v{snap?.version ?? "0.2.0"} · {snap ? platformLabel(snap.platform) : "…"} · Tauri 2
         </span>
         <span>
-          TUN：Windows Wintun · Android VpnService 已支持 · iOS NetworkExtension 需签名扩展 · 路由规则 / 出站链式 /
+          TUN：Windows Wintun · Android VpnService · Linux /dev/net/tun 已支持 · iOS NetworkExtension 需签名扩展 · 路由规则 / 出站链式 /
           DoH / 优选 IP 已支持
         </span>
       </footer>

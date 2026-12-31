@@ -26,8 +26,8 @@ use v2rayn_core::outbound::{
 };
 use v2rayn_core::proxy::{ProtocolConfig, ProxyConfig, TransportKind};
 use v2rayn_core::{
-    parse_share_link, parse_subscription_lenient, Error as CoreError, ProxyOutbound, Socks5Auth,
-    Socks5Server, SubscriptionFormat, TargetAddr,
+    format_share_link, parse_share_link, parse_subscription_lenient, Error as CoreError,
+    ProxyOutbound, Socks5Auth, Socks5Server, SubscriptionFormat, TargetAddr,
 };
 
 pub mod http_inbound;
@@ -37,7 +37,7 @@ use http_inbound::HttpProxyServer;
 use routing::{parse_rules, rule_views, RouteRuleView, RoutingOutbound};
 
 const MAX_LOGS: usize = 400;
-const DEFAULT_LISTEN_PORT: u16 = 1080;
+const DEFAULT_LISTEN_PORT: u16 = 10808;
 const MAX_LATENCY_CONCURRENCY: usize = 6;
 
 fn now_ms() -> u64 {
@@ -115,7 +115,11 @@ fn default_test_timeout() -> u64 {
 }
 
 fn default_http_port() -> u16 {
-    1081
+    10809
+}
+
+fn default_system_proxy() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,7 +136,7 @@ pub struct Settings {
     pub test_url: String,
     #[serde(default = "default_test_timeout")]
     pub test_timeout_secs: u64,
-    #[serde(default)]
+    #[serde(default = "default_system_proxy")]
     pub system_proxy: bool,
     #[serde(default)]
     pub minimize_to_tray: bool,
@@ -148,12 +152,22 @@ pub struct Settings {
     pub use_doh: bool,
     #[serde(default)]
     pub preferred_ips: String,
-    #[serde(default)]
+    #[serde(default = "default_routing_enabled")]
     pub routing_enabled: bool,
-    #[serde(default)]
+    #[serde(default = "default_routing_rules")]
     pub routing_rules: String,
     #[serde(default)]
     pub tun_enabled: bool,
+}
+
+const DEFAULT_ROUTING_RULES: &str = "# 局域网与回环直连\nip:127.0.0.0/8,direct\nip:10.0.0.0/8,direct\nip:172.16.0.0/12,direct\nip:192.168.0.0/16,direct\nip:169.254.0.0/16,direct\n# 国内常见域名直连（绕过大陆）\ndomain:cn,direct\ndomain:baidu.com,direct\ndomain:qq.com,direct\ndomain:weixin.qq.com,direct\ndomain:tencent.com,direct\ndomain:taobao.com,direct\ndomain:tmall.com,direct\ndomain:alipay.com,direct\ndomain:alicdn.com,direct\ndomain:aliyun.com,direct\ndomain:aliyuncs.com,direct\ndomain:jd.com,direct\ndomain:163.com,direct\ndomain:126.com,direct\ndomain:bilibili.com,direct\ndomain:hdslb.com,direct\ndomain:zhihu.com,direct\ndomain:weibo.com,direct\ndomain:sina.com.cn,direct\ndomain:sohu.com,direct\ndomain:douyin.com,direct\ndomain:bytedance.com,direct\ndomain:toutiao.com,direct\ndomain:iqiyi.com,direct\ndomain:youku.com,direct\ndomain:meituan.com,direct\ndomain:xiaomi.com,direct\ndomain:huawei.com,direct\ndomain:12306.cn,direct\ndomain:gov.cn,direct\ndomain:edu.cn,direct";
+
+fn default_routing_enabled() -> bool {
+    true
+}
+
+fn default_routing_rules() -> String {
+    DEFAULT_ROUTING_RULES.to_string()
 }
 
 impl Default for Settings {
@@ -165,7 +179,7 @@ impl Default for Settings {
             socks_password: String::new(),
             test_url: default_test_url(),
             test_timeout_secs: default_test_timeout(),
-            system_proxy: false,
+            system_proxy: default_system_proxy(),
             minimize_to_tray: false,
             chain_proxy: String::new(),
             trojan_fallback: String::new(),
@@ -173,8 +187,8 @@ impl Default for Settings {
             doh_servers: String::new(),
             use_doh: false,
             preferred_ips: String::new(),
-            routing_enabled: false,
-            routing_rules: String::new(),
+            routing_enabled: default_routing_enabled(),
+            routing_rules: default_routing_rules(),
             tun_enabled: false,
         }
     }
@@ -682,10 +696,15 @@ fn cipher_name(protocol: &ProtocolConfig) -> Option<String> {
 }
 
 fn ech_label(cfg: &ProxyConfig) -> Option<String> {
-    cfg.ech.as_ref().map(|ech| match &ech.sni {
-        Some(sni) => format!("{sni}+{}", ech.doh),
-        None => ech.doh.clone(),
-    })
+    if let Some(ech) = &cfg.ech {
+        return Some(match &ech.sni {
+            Some(sni) => format!("{sni}+{}", ech.doh),
+            None => ech.doh.clone(),
+        });
+    }
+    cfg.ech_config_list
+        .as_ref()
+        .map(|list| format!("ECHConfigList ({} 字节)", list.len()))
 }
 
 fn node_from_config(cfg: &ProxyConfig, link: String, name: String, source: Option<String>) -> Node {
@@ -719,91 +738,10 @@ fn node_from_config(cfg: &ProxyConfig, link: String, name: String, source: Optio
     }
 }
 
-fn encode_param(value: &str) -> String {
-    percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC).to_string()
-}
-
 /// Rebuilds a share link from a parsed ProxyConfig so subscription entries
 /// (Clash / Surge / sing-box / Shadowrocket) can be stored and re-parsed at connect time.
 fn link_from_config(cfg: &ProxyConfig, name: &str) -> String {
-    let host = if cfg.server.contains(':') && !cfg.server.starts_with('[') {
-        format!("[{}]", cfg.server)
-    } else {
-        cfg.server.clone()
-    };
-    let mut params: Vec<(String, String)> = Vec::new();
-    match &cfg.protocol {
-        ProtocolConfig::Vless { .. } => {
-            params.push(("encryption".into(), "none".into()));
-        }
-        ProtocolConfig::Trojan { .. } | ProtocolConfig::Shadowsocks { .. } => {}
-    }
-    let is_ss = matches!(cfg.protocol, ProtocolConfig::Shadowsocks { .. });
-    params.push((
-        "security".into(),
-        if cfg.tls { "tls" } else { "none" }.into(),
-    ));
-    if !is_ss {
-        params.push(("type".into(), transport_name(cfg.transport).into()));
-    }
-    match cfg.transport {
-        TransportKind::Ws => {
-            params.push(("path".into(), cfg.ws_path.clone()));
-            if let Some(host) = &cfg.ws_host {
-                params.push(("host".into(), host.clone()));
-            }
-            if let Some(ed) = cfg.early_data {
-                if ed > 0 {
-                    params.push(("ed".into(), ed.to_string()));
-                }
-            }
-        }
-        TransportKind::Xhttp => {
-            params.push(("path".into(), cfg.ws_path.clone()));
-            if let Some(host) = &cfg.ws_host {
-                params.push(("host".into(), host.clone()));
-            }
-        }
-        TransportKind::Grpc => {
-            params.push(("servicename".into(), cfg.ws_path.clone()));
-            if let Some(authority) = &cfg.ws_host {
-                params.push(("authority".into(), authority.clone()));
-            }
-        }
-    }
-    if let Some(sni) = &cfg.sni {
-        params.push(("sni".into(), sni.clone()));
-    }
-    if !cfg.alpn.is_empty() {
-        params.push(("alpn".into(), cfg.alpn.join(",")));
-    }
-    if let Some(ech) = &cfg.ech {
-        let value = match &ech.sni {
-            Some(sni) => format!("{sni}+{}", ech.doh),
-            None => ech.doh.clone(),
-        };
-        params.push(("ech".into(), value));
-    }
-    let query = params
-        .iter()
-        .map(|(k, v)| format!("{}={}", k, encode_param(v)))
-        .collect::<Vec<_>>()
-        .join("&");
-    let fragment = encode_param(name);
-    match &cfg.protocol {
-        ProtocolConfig::Vless { uuid } => {
-            format!("vless://{uuid}@{host}:{}?{query}#{fragment}", cfg.port)
-        }
-        ProtocolConfig::Trojan { password } => format!(
-            "trojan://{}@{host}:{}?{query}#{fragment}",
-            encode_param(password),
-            cfg.port
-        ),
-        ProtocolConfig::Shadowsocks { password, method } => {
-            let userinfo = STANDARD.encode(format!("{}:{}", method.name(), password));
-            format!("ss://{userinfo}@{host}:{}?{query}#{fragment}", cfg.port)
-        }
-    }
+    format_share_link(cfg, Some(name))
 }
 
 fn node_from_link(link: &str, source: Option<String>) -> Node {
@@ -2488,10 +2426,50 @@ mod tests {
             assert_eq!(cfg.ws_host, cfg2.ws_host, "link={link}");
             assert_eq!(cfg.early_data, cfg2.early_data, "link={link}");
             assert_eq!(ech_label(&cfg), ech_label(&cfg2), "link={link}");
+            assert_eq!(cfg.allow_insecure, cfg2.allow_insecure, "link={link}");
+            assert_eq!(cfg.ech_config_list, cfg2.ech_config_list, "link={link}");
             let node = node_from_link(&rebuilt, None);
             assert!(node.supported, "rebuilt node unsupported: {:?} link={rebuilt}", node.error);
             assert_eq!(node.name, "round-trip");
         }
+    }
+
+    #[test]
+    fn subscription_allow_insecure_and_ech_survive_import() {
+        let ech_bytes = vec![0xfe, 0x0d, 0x00, 0x41, 0x01, 0x02, 0x03];
+        let ech_b64 = STANDARD.encode(&ech_bytes);
+        let clash = format!(
+            r#"proxies:
+  - name: clash-insecure
+    type: vless
+    server: insecure.example.com
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    tls: true
+    servername: insecure.example.com
+    network: ws
+    ws-opts:
+      path: /ws
+    skip-cert-verify: true
+    ech-opts:
+      enable: true
+      config: "{ech_b64}"
+"#
+        );
+        let (nodes, errors) = parse_import_text(&clash, Some("clash".into()));
+        assert_eq!(errors, Vec::<String>::new());
+        assert_eq!(nodes.len(), 1, "nodes: {nodes:?}");
+        let node = &nodes[0];
+        assert!(node.supported, "error: {:?}", node.error);
+        assert_eq!(
+            node.ech.as_deref(),
+            Some(format!("ECHConfigList ({} 字节)", ech_bytes.len()).as_str())
+        );
+        assert!(node.link.contains("allowInsecure=1"), "link={}", node.link);
+        assert!(node.link.contains("ech_config="), "link={}", node.link);
+        let cfg = parse_share_link(&node.link).expect("rebuilt link parses");
+        assert!(cfg.allow_insecure, "link={}", node.link);
+        assert_eq!(cfg.ech_config_list.as_deref(), Some(ech_bytes.as_slice()), "link={}", node.link);
     }
 
     #[test]
@@ -2582,10 +2560,10 @@ proxies:
         )
         .unwrap();
         assert_eq!(store.settings.listen_port, 1080);
-        assert_eq!(store.settings.http_port, 1081);
+        assert_eq!(store.settings.http_port, 10809);
         assert_eq!(store.settings.test_url, "http://www.gstatic.com/generate_204");
         assert_eq!(store.settings.test_timeout_secs, 5);
-        assert!(!store.settings.system_proxy);
+        assert!(store.settings.system_proxy);
         assert!(!store.settings.minimize_to_tray);
         assert!(store.settings.socks_username.is_empty());
         assert!(store.settings.socks_password.is_empty());
@@ -2595,8 +2573,9 @@ proxies:
         assert!(store.settings.doh_servers.is_empty());
         assert!(!store.settings.use_doh);
         assert!(store.settings.preferred_ips.is_empty());
-        assert!(!store.settings.routing_enabled);
-        assert!(store.settings.routing_rules.is_empty());
+        assert!(store.settings.routing_enabled);
+        assert!(store.settings.routing_rules.contains("ip:192.168.0.0/16,direct"));
+        assert!(store.settings.routing_rules.contains("domain:cn,direct"));
         assert!(!store.settings.tun_enabled);
     }
 
@@ -2781,6 +2760,7 @@ proxies:
         let node = node_from_link(&link, None);
         assert!(node.supported, "node error: {:?}", node.error);
         let mut settings = Settings::default();
+        settings.routing_enabled = false;
         settings.chain_proxy = format!("socks5://127.0.0.1:{}", proxy_addr.port());
         let prepared = prepare_node_outbound(&node, &settings).await.unwrap();
         let outbound = prepared.outbound.clone();
@@ -2930,6 +2910,7 @@ proxies:
         assert!(node.supported, "node error: {:?}", node.error);
 
         let mut settings = Settings::default();
+        settings.routing_enabled = false;
         settings.trojan_fallback = format!("trojan://{VLESS_UUID}@127.0.0.1:{trojan_port}");
         let prepared = prepare_node_outbound(&node, &settings).await.unwrap();
         let outbound = prepared.outbound.clone();
@@ -2938,6 +2919,7 @@ proxies:
 
         // ProxyIP fallback: direct connect to a dead target fails, so the candidate echo server is used.
         let mut settings = Settings::default();
+        settings.routing_enabled = false;
         settings.proxy_ips = format!("127.0.0.1:{}", echo_addr.port());
         let prepared = prepare_node_outbound(&node, &settings).await.unwrap();
         let outbound = prepared.outbound.clone();

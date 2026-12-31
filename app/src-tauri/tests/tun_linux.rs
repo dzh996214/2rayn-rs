@@ -207,3 +207,97 @@ async fn tun_stack_relays_tcp_and_dns_through_outbound() {
     stack.stop();
     let _ = run_ip(&["link", "del", tun_name]);
 }
+
+struct DirectRewriteOutbound {
+    echo: SocketAddr,
+    dns_reply: Vec<u8>,
+}
+
+#[async_trait::async_trait]
+impl Outbound for DirectRewriteOutbound {
+    async fn connect_tcp(&self, _target: &TargetAddr) -> v2rayn_core::Result<BoxedTransport> {
+        v2rayn_core::DirectOutbound::default()
+            .connect_tcp(&TargetAddr::from_host_port("127.0.0.1", self.echo.port()))
+            .await
+    }
+
+    async fn dns_query(
+        &self,
+        _server: &TargetAddr,
+        _query: &[u8],
+    ) -> v2rayn_core::Result<bytes::Bytes> {
+        Ok(bytes::Bytes::from(self.dns_reply.clone()))
+    }
+}
+
+fn is_root() -> bool {
+    Command::new("id")
+        .arg("-u")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
+        .unwrap_or(false)
+}
+
+fn default_route() -> String {
+    let out = Command::new("ip")
+        .args(["-4", "route", "show", "default"])
+        .output()
+        .expect("ip route show default");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+/// Real Linux TUN takeover: `start_linux_tun` replaces the host default route with `v2tun0`
+/// (after adding exclude routes), traffic to an arbitrary IPv4 destination flows into the TUN
+/// device → smoltcp stack → outbound, and `stop()` restores the default route + /etc/resolv.conf.
+/// Run with `sudo <test-binary> linux_tun_takes_over_default_route_and_restores --exact --nocapture`.
+#[tokio::test]
+async fn linux_tun_takes_over_default_route_and_restores() {
+    if !is_root() {
+        eprintln!("跳过 Linux TUN 默认路由接管测试（需要 root）");
+        return;
+    }
+    let original_default = default_route();
+    if original_default.is_empty() {
+        eprintln!("跳过 Linux TUN 默认路由接管测试（没有 IPv4 默认路由）");
+        return;
+    }
+    let original_resolv = std::fs::read_to_string("/etc/resolv.conf").ok();
+    let echo_addr = start_echo_server().await;
+    let outbound: Arc<dyn Outbound> = Arc::new(DirectRewriteOutbound {
+        echo: echo_addr,
+        dns_reply: b"dns".to_vec(),
+    });
+
+    let stack = v2rayn_app_lib::tun::linux::start_linux_tun(outbound, Vec::new())
+        .await
+        .expect("start linux tun");
+    let taken = default_route();
+    assert!(taken.contains("v2tun0"), "default route should use v2tun0, got: {taken}");
+
+    // Any public IPv4 destination follows the new default route into the TUN device.
+    let mut client = TcpStream::connect("1.2.3.4:80").await.expect("connect via default route");
+    client.write_all(b"hello-linux-tun").await.unwrap();
+    let mut echoed = vec![0u8; b"hello-linux-tun".len()];
+    tokio::time::timeout(Duration::from_secs(10), client.read_exact(&mut echoed))
+        .await
+        .expect("tun tcp timeout")
+        .expect("tun tcp read");
+    assert_eq!(&echoed, b"hello-linux-tun");
+    drop(client);
+
+    stack.stop();
+    let restored = default_route();
+    assert_eq!(restored, original_default, "default route must be restored after stop");
+    if let Some(original) = original_resolv {
+        assert_eq!(
+            std::fs::read_to_string("/etc/resolv.conf").ok().as_deref(),
+            Some(original.as_str()),
+            "/etc/resolv.conf must be restored after stop"
+        );
+    }
+}
