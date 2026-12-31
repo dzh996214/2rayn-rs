@@ -1,31 +1,14 @@
-const SYSTEM_NOTIFY_KEY = "v2rayn.notify.system";
+import { api } from "./api";
 
-export function loadSystemNotify(): boolean {
-  try {
-    return localStorage.getItem(SYSTEM_NOTIFY_KEY) !== "0";
-  } catch {
-    return true;
-  }
-}
+let fallbackAsked = false;
 
-export function saveSystemNotify(on: boolean): void {
-  try {
-    localStorage.setItem(SYSTEM_NOTIFY_KEY, on ? "1" : "0");
-  } catch {
-    /* ignore */
-  }
-}
-
-let permissionAsked = false;
-
-export function notifySystem(title: string, body: string): void {
-  if (!loadSystemNotify()) return;
+function webNotify(title: string, body: string): void {
   if (typeof window === "undefined" || typeof Notification === "undefined") return;
   try {
     if (Notification.permission === "granted") {
       new Notification(title, { body });
-    } else if (Notification.permission === "default" && !permissionAsked) {
-      permissionAsked = true;
+    } else if (Notification.permission === "default" && !fallbackAsked) {
+      fallbackAsked = true;
       void Notification.requestPermission().then((perm) => {
         if (perm === "granted") new Notification(title, { body });
       });
@@ -33,4 +16,13 @@ export function notifySystem(title: string, body: string): void {
   } catch {
     /* Notification API unavailable in this webview */
   }
+}
+
+/// Sends a system notification through the backend (tauri-plugin-notification),
+/// which honours the `notifications_enabled` setting. Falls back to the Web
+/// Notification API only when the backend command is unavailable.
+export function notifySystem(title: string, body: string): void {
+  api
+    .notifyUser(title, body)
+    .catch(() => webNotify(title, body));
 }

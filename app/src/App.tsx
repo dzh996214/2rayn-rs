@@ -25,13 +25,13 @@ import {
 } from "./fontSize";
 import { LANGUAGES, useT, type Lang } from "./i18n";
 import { ACCENT_PRESETS, loadAccent, loadThemeMode, saveAccent, saveThemeMode } from "./theme";
-import { loadSystemNotify, notifySystem, saveSystemNotify } from "./notify";
+import { notifySystem } from "./notify";
 
 type DialogState =
   | { kind: "addServer"; protocol: string; editing?: NodeInfo }
   | { kind: "subSetting" }
   | { kind: "routingSetting" }
-  | { kind: "optionSetting" }
+  | { kind: "optionSetting"; tab?: string }
   | { kind: "dnsSetting" }
   | { kind: "backup" }
   | { kind: "connections" }
@@ -108,7 +108,6 @@ export default function App() {
   const [dialog, setDialog] = useState<DialogState | null>(null);
   const [themeMode, setThemeMode] = useState(loadThemeMode);
   const [accent, setAccent] = useState(loadAccent);
-  const [systemNotify, setSystemNotify] = useState(loadSystemNotify);
   const [fontSize, setFontSize] = useState(loadFontSize);
   const [split, setSplit] = useState(() => Number(localStorage.getItem("v2rayn.split") ?? "62") || 62);
   const [tabPage, setTabPage] = useState<"profiles" | "msg">("profiles");
@@ -176,10 +175,6 @@ export default function App() {
   }, [accent]);
 
   useEffect(() => {
-    saveSystemNotify(systemNotify);
-  }, [systemNotify]);
-
-  useEffect(() => {
     document.documentElement.style.setProperty("--font-size", `${fontSize}px`);
     saveFontSize(fontSize);
   }, [fontSize]);
@@ -221,10 +216,8 @@ export default function App() {
       const node = s?.nodes.find((n) => n.id === s.selected_id);
       const name = node?.name ?? "";
       toast("ok", t("已连接到 {name}", { name }));
-      notifySystem(t("连接成功"), t("已连接到 {name}", { name }));
     } else {
       toast("info", t("连接已断开"));
-      notifySystem(t("连接已断开"), t("连接已断开，请检查网络或节点"));
     }
   }, [connected, toast, t]);
 
@@ -475,7 +468,6 @@ export default function App() {
           try {
             const msg = await api.updateAllSubscriptions();
             toast("ok", msg);
-            notifySystem(t("订阅分组"), msg);
           } catch (e) {
             toast("err", errorText(e));
           }
@@ -507,7 +499,6 @@ export default function App() {
           try {
             await api.updateSubscription(selectedSub);
             toast("ok", t("当前订阅已更新"));
-            notifySystem(t("订阅分组"), t("当前订阅已更新"));
           } catch (e) {
             toast("err", errorText(e));
           }
@@ -576,15 +567,31 @@ export default function App() {
       },
       { key: "dns", label: t("DNS 设置"), icon: "Globe", onClick: () => setDialog({ kind: "dnsSetting" }) },
       { key: "template", label: t("完整配置模板设置"), disabled: true, title: t("当前版本不支持") },
-      ...(isWindows
+      ...(snap.desktop
         ? [
-            { key: "hotkey", label: t("全局热键设置"), disabled: true, title: t("当前版本不支持") } as MenuItemDef,
+            {
+              key: "hotkey",
+              label: t("全局热键设置"),
+              icon: "Star",
+              onClick: () => setDialog({ kind: "optionSetting", tab: "hotkey" }),
+            } as MenuItemDef,
           ]
         : []),
       { key: "sep1", separator: true },
-      ...(isWindows
+      ...(snap.desktop
         ? [
-            { key: "admin", label: t("以管理员身份重启"), disabled: true, title: t("当前版本不支持") } as MenuItemDef,
+            {
+              key: "admin",
+              label: t("以管理员身份重启"),
+              icon: "Restart",
+              onClick: async () => {
+                try {
+                  await api.restartAsAdmin();
+                } catch (e) {
+                  toast("err", errorText(e));
+                }
+              },
+            } as MenuItemDef,
             {
               key: "uwp",
               label: t("解除 Win10 UWP 应用回环代理限制"),
@@ -940,7 +947,22 @@ export default function App() {
                 {t("系统通知")}
               </div>
               <div className="form-control">
-                <Switch checked={systemNotify} onChange={setSystemNotify} title={t("系统通知")} />
+                <Switch
+                  checked={snap?.settings.notifications_enabled ?? true}
+                  onChange={(on) => {
+                    const settings = snap?.settings;
+                    if (!settings) return;
+                    void (async () => {
+                      try {
+                        await api.updateSettings({ ...settings, notifications_enabled: on });
+                        await refresh();
+                      } catch (e) {
+                        toast("err", errorText(e));
+                      }
+                    })();
+                  }}
+                  title={t("系统通知")}
+                />
               </div>
             </div>
           </div>
@@ -978,6 +1000,7 @@ export default function App() {
               onFontSizeChange={setFontSize}
               language={lang}
               onLanguageChange={setLang}
+              initialTab={dialog.tab}
               onClose={() => setDialog(null)}
               refresh={refresh}
               toast={toast}

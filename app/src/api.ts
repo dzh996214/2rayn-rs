@@ -367,6 +367,7 @@ export const api = {
   downloadUpdate: () => invoke<UpdateProgress>("download_update"),
   installUpdate: (path: string) => invoke<InstallOutcome>("install_update", { path }),
   restartAsAdmin: () => invoke<void>("restart_as_admin"),
+  notifyUser: (title: string, body: string) => invoke<void>("notify_user", { title, body }),
   openDataDir: () => invoke<string>("open_data_dir"),
   openUrl: (url: string) => invoke<void>("open_url", { url }),
   exitApp: () => invoke<void>("exit_app"),

@@ -5079,6 +5079,11 @@ async fn install_update(
 }
 
 #[tauri::command]
+fn notify_user(state: State<'_, AppState>, title: String, body: String) {
+    platform::notify_state(&state, &title, &body);
+}
+
+#[tauri::command]
 async fn restart_as_admin(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -6270,6 +6275,7 @@ pub fn run() {
             download_update,
             install_update,
             restart_as_admin,
+            notify_user,
             open_data_dir,
             open_url,
             set_sys_proxy_mode,

@@ -724,6 +724,7 @@ export function OptionSettingDialog({
   onFontSizeChange,
   language,
   onLanguageChange,
+  initialTab,
   onClose,
   refresh,
   toast,
@@ -733,6 +734,7 @@ export function OptionSettingDialog({
   onFontSizeChange: (n: number) => void;
   language: Lang;
   onLanguageChange: (l: Lang) => void;
+  initialTab?: string;
   onClose: () => void;
   refresh: () => Promise<void>;
   toast: ToastFn;
@@ -740,7 +742,7 @@ export function OptionSettingDialog({
   const [draft, setDraft] = useState<Settings>({ ...snap.settings });
   const [autostart, setAutostart] = useState(false);
   const [autostartLoaded, setAutostartLoaded] = useState(false);
-  const [tab, setTab] = useState("basic");
+  const [tab, setTab] = useState(initialTab || "basic");
   const [saving, setSaving] = useState(false);
   const [secondPort, setSecondPort] = useState(String(snap.settings.http_port || 10809));
 
