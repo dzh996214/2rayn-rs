@@ -36,5 +36,7 @@ webpki-roots = "1"
 x25519-dalek = { version = "2", default-features = false, features = ["static_secrets"] }
 
 [profile.release]
+opt-level = "s"
 lto = "thin"
+codegen-units = 1
 strip = true

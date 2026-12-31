@@ -4,7 +4,7 @@ use std::hash::{Hash, Hasher};
 use std::io::{self, Read, Write};
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -41,6 +41,10 @@ use routing::{
     geo_codes, parse_rules, rule_views, uses_geo_rules, GeoRules, RouteAction, RouteRuleView,
     RoutingOutbound,
 };
+
+#[cfg(target_os = "windows")]
+#[global_allocator]
+static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const MAX_LOGS: usize = 400;
 const DEFAULT_LISTEN_PORT: u16 = 10808;
@@ -302,6 +306,8 @@ pub struct Snapshot {
     pub ruleset: RulesetStatus,
     pub subscriptions: Vec<Subscription>,
     pub routing_items: Vec<RoutingItemView>,
+    pub store_rev: u64,
+    pub logs_rev: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -357,6 +363,7 @@ pub struct ImportResult {
 #[derive(Default)]
 struct LogBuffer {
     entries: Mutex<VecDeque<LogEntry>>,
+    rev: AtomicU64,
 }
 
 impl LogBuffer {
@@ -374,16 +381,22 @@ impl LogBuffer {
             level: level.to_string(),
             message,
         });
+        self.rev.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn snapshot(&self) -> Vec<LogEntry> {
+    fn snapshot_since(&self, since: Option<u64>) -> (Vec<LogEntry>, u64) {
         let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        guard.iter().cloned().collect()
+        let rev = self.rev.load(Ordering::SeqCst);
+        if since == Some(rev) {
+            return (Vec::new(), rev);
+        }
+        (guard.iter().cloned().collect(), rev)
     }
 
     fn clear(&self) {
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         guard.clear();
+        self.rev.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -464,6 +477,7 @@ pub struct AppState {
     rulesets: RulesetCache,
     geo: AsyncMutex<Option<(Arc<GeoRules>, (HashSet<String>, HashSet<String>))>>,
     ruleset_warning: Mutex<Option<String>>,
+    store_rev: AtomicU64,
 }
 
 impl AppState {
@@ -483,6 +497,7 @@ impl AppState {
             rulesets,
             geo: AsyncMutex::new(None),
             ruleset_warning: Mutex::new(None),
+            store_rev: AtomicU64::new(0),
         }
     }
 
@@ -654,6 +669,7 @@ impl AppState {
     }
 
     fn save(&self) {
+        self.store_rev.fetch_add(1, Ordering::SeqCst);
         let store = {
             let guard = self.store.lock().unwrap_or_else(|e| e.into_inner());
             guard.clone()
@@ -1735,10 +1751,12 @@ fn write_ruleset_cache(path: &std::path::Path, bytes: &[u8]) -> Result<(), Strin
 
 async fn geo_for_settings(state: &AppState, settings: &Settings) -> Option<Arc<GeoRules>> {
     if !settings.routing_enabled || settings.routing_mode == ROUTING_MODE_GLOBAL {
+        *state.geo.lock().await = None;
         return None;
     }
     let rules = parse_rules(&settings.routing_rules).ok()?;
     if !uses_geo_rules(&rules) {
+        *state.geo.lock().await = None;
         return None;
     }
     state.geo_rules(&geo_codes(&rules)).await
@@ -1945,10 +1963,71 @@ async fn measure_node(
 }
 
 async fn build_snapshot(state: &AppState) -> Snapshot {
-    let (nodes, selected_id, settings) = {
-        let guard = state.store.lock().unwrap_or_else(|e| e.into_inner());
-        (guard.nodes.clone(), guard.selected_id.clone(), guard.settings.clone())
-    };
+    build_snapshot_since(state, None, None).await
+}
+
+async fn build_snapshot_since(
+    state: &AppState,
+    since_store_rev: Option<u64>,
+    since_logs_rev: Option<u64>,
+) -> Snapshot {
+    let store_rev = state.store_rev.load(Ordering::SeqCst);
+    let store_unchanged = since_store_rev == Some(store_rev);
+    let (nodes, selected_id, settings, subscriptions, preferred_entries, routing_rules_parsed, routing_error, routing_items) =
+        if store_unchanged {
+            (
+                Vec::new(),
+                None,
+                Settings::default(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                None,
+                Vec::new(),
+            )
+        } else {
+            let (nodes, selected_id, settings, subscriptions) = {
+                let guard = state.store.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    guard.nodes.clone(),
+                    guard.selected_id.clone(),
+                    guard.settings.clone(),
+                    guard.subscriptions.clone(),
+                )
+            };
+            let preferred_entries = preferred_views(&settings.preferred_ips);
+            let (routing_rules_parsed, routing_error) = match parse_rules(&settings.routing_rules) {
+                Ok(rules) => (rule_views(&rules), None),
+                Err(e) => (Vec::new(), Some(e)),
+            };
+            let routing_items = vec![
+                RoutingItemView {
+                    id: ROUTING_MODE_BYPASS.to_string(),
+                    remarks: "绕过大陆(Whitelist)".to_string(),
+                    active: settings.routing_mode == ROUTING_MODE_BYPASS,
+                },
+                RoutingItemView {
+                    id: ROUTING_MODE_BLACKLIST.to_string(),
+                    remarks: "黑名单(Blacklist)".to_string(),
+                    active: settings.routing_mode == ROUTING_MODE_BLACKLIST,
+                },
+                RoutingItemView {
+                    id: ROUTING_MODE_GLOBAL.to_string(),
+                    remarks: "全局(Global)".to_string(),
+                    active: settings.routing_mode == ROUTING_MODE_GLOBAL,
+                },
+            ];
+            (
+                nodes,
+                selected_id,
+                settings,
+                subscriptions,
+                preferred_entries,
+                routing_rules_parsed,
+                routing_error,
+                routing_items,
+            )
+        };
     let (connected, listen_addr, http_listen_addr, connected_node, connected_id, tun_active) = {
         let conn_guard = state.conn.lock().await;
         match conn_guard.as_ref() {
@@ -1976,32 +2055,7 @@ async fn build_snapshot(state: &AppState) -> Snapshot {
         .cloned()
         .collect();
     testing.sort();
-    let preferred_entries = preferred_views(&settings.preferred_ips);
-    let (routing_rules_parsed, routing_error) = match parse_rules(&settings.routing_rules) {
-        Ok(rules) => (rule_views(&rules), None),
-        Err(e) => (Vec::new(), Some(e)),
-    };
-    let subscriptions = {
-        let guard = state.store.lock().unwrap_or_else(|e| e.into_inner());
-        guard.subscriptions.clone()
-    };
-    let routing_items = vec![
-        RoutingItemView {
-            id: ROUTING_MODE_BYPASS.to_string(),
-            remarks: "绕过大陆(Whitelist)".to_string(),
-            active: settings.routing_mode == ROUTING_MODE_BYPASS,
-        },
-        RoutingItemView {
-            id: ROUTING_MODE_BLACKLIST.to_string(),
-            remarks: "黑名单(Blacklist)".to_string(),
-            active: settings.routing_mode == ROUTING_MODE_BLACKLIST,
-        },
-        RoutingItemView {
-            id: ROUTING_MODE_GLOBAL.to_string(),
-            remarks: "全局(Global)".to_string(),
-            active: settings.routing_mode == ROUTING_MODE_GLOBAL,
-        },
-    ];
+    let (logs, logs_rev) = state.logs.snapshot_since(since_logs_rev);
     Snapshot {
         nodes,
         selected_id,
@@ -2011,7 +2065,7 @@ async fn build_snapshot(state: &AppState) -> Snapshot {
         http_listen_addr,
         connected_node,
         connected_id,
-        logs: state.logs.snapshot(),
+        logs,
         version: env!("CARGO_PKG_VERSION").to_string(),
         platform: platform_name().to_string(),
         desktop: is_desktop(),
@@ -2030,6 +2084,8 @@ async fn build_snapshot(state: &AppState) -> Snapshot {
         ruleset: state.ruleset_status(),
         subscriptions,
         routing_items,
+        store_rev,
+        logs_rev,
     }
 }
 
@@ -2077,6 +2133,7 @@ async fn stop_conn(state: &AppState) {
         }
     }
     drop(guard);
+    *state.geo.lock().await = None;
     clear_system_proxy(state);
 }
 
@@ -2272,9 +2329,13 @@ async fn do_disconnect(state: &AppState) -> Result<Snapshot, String> {
     Ok(build_snapshot(state).await)
 }
 
-#[tauri::command]
-async fn get_snapshot(state: State<'_, AppState>) -> Result<Snapshot, String> {
-    Ok(build_snapshot(&state).await)
+#[tauri::command(rename_all = "snake_case")]
+async fn get_snapshot(
+    state: State<'_, AppState>,
+    since_store_rev: Option<u64>,
+    since_logs_rev: Option<u64>,
+) -> Result<Snapshot, String> {
+    Ok(build_snapshot_since(&state, since_store_rev, since_logs_rev).await)
 }
 
 #[tauri::command]
@@ -3917,6 +3978,41 @@ fn clear_logs(state: State<'_, AppState>) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
+fn tune_webview_memory(window: &tauri::WebviewWindow) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+    };
+    use windows::core::Interface;
+    let result = window.with_webview(|webview| {
+        let controller = webview.controller();
+        let core = match unsafe { controller.CoreWebView2() } {
+            Ok(core) => core,
+            Err(e) => {
+                tracing::warn!("获取 WebView2 CoreWebView2 失败: {e}");
+                return;
+            }
+        };
+        if let Ok(settings) = unsafe { core.Settings() } {
+            let _ = unsafe { settings.SetAreDefaultContextMenusEnabled(false) };
+            let _ = unsafe { settings.SetIsStatusBarEnabled(false) };
+        }
+        match core.cast::<ICoreWebView2_19>() {
+            Ok(webview19) => {
+                if let Err(e) = unsafe {
+                    webview19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW)
+                } {
+                    tracing::warn!("设置 WebView2 低内存模式失败: {e}");
+                }
+            }
+            Err(e) => tracing::warn!("当前 WebView2 运行时版本不支持低内存模式: {e}"),
+        }
+    });
+    if let Err(e) = result {
+        tracing::warn!("应用 WebView2 低内存配置失败: {e}");
+    }
+}
+
 #[cfg(desktop)]
 fn show_main_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
@@ -4046,6 +4142,8 @@ pub fn run() {
                         "v2rayN - V{} - X64",
                         env!("CARGO_PKG_VERSION")
                     ));
+                    #[cfg(target_os = "windows")]
+                    tune_webview_memory(&window);
                 }
                 if let Err(e) = setup_tray(app) {
                     tracing::warn!("初始化系统托盘失败: {e}");
@@ -4741,5 +4839,52 @@ proxies:
         let outbound = prepared.outbound.clone();
         let echoed = echo_roundtrip_via(&outbound, dead_port).await;
         assert_eq!(&echoed, b"hello-chain");
+    }
+
+    #[tokio::test]
+    async fn incremental_snapshot_skips_unchanged_store_and_logs() {
+        let dir = std::env::temp_dir().join(format!("v2rayn-app-snap-test-{}", now_ms()));
+        let logs = Arc::new(LogBuffer::default());
+        let state = AppState::new(dir.clone(), logs.clone(), PathBuf::new());
+        logs.push("info", "first");
+        let first = build_snapshot_since(&state, None, None).await;
+        assert_eq!(first.logs.len(), 1);
+        assert!(first.logs_rev > 0);
+
+        let second = build_snapshot_since(
+            &state,
+            Some(first.store_rev),
+            Some(first.logs_rev),
+        )
+        .await;
+        assert!(second.logs.is_empty());
+        assert_eq!(second.logs_rev, first.logs_rev);
+        assert_eq!(second.store_rev, first.store_rev);
+
+        logs.push("info", "second");
+        let third = build_snapshot_since(
+            &state,
+            Some(first.store_rev),
+            Some(first.logs_rev),
+        )
+        .await;
+        assert_eq!(third.logs.len(), 2);
+        assert!(third.logs_rev > first.logs_rev);
+
+        {
+            let mut store = state.store.lock().unwrap();
+            store.nodes.push(node_from_link(VLESS, None));
+        }
+        state.save();
+        let fourth = build_snapshot_since(
+            &state,
+            Some(third.store_rev),
+            Some(third.logs_rev),
+        )
+        .await;
+        assert_eq!(fourth.nodes.len(), 1);
+        assert!(fourth.store_rev > third.store_rev);
+        assert!(fourth.logs.is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

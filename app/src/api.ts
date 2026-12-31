@@ -142,6 +142,8 @@ export interface Snapshot {
   ruleset: RulesetStatus;
   subscriptions: Subscription[];
   routing_items: RoutingItemView[];
+  store_rev: number;
+  logs_rev: number;
 }
 
 export interface ImportResult {
@@ -152,7 +154,11 @@ export interface ImportResult {
 }
 
 export const api = {
-  snapshot: () => invoke<Snapshot>("get_snapshot"),
+  snapshot: (sinceStoreRev?: number | null, sinceLogsRev?: number | null) =>
+    invoke<Snapshot>("get_snapshot", {
+      since_store_rev: sinceStoreRev ?? null,
+      since_logs_rev: sinceLogsRev ?? null,
+    }),
   importLinks: (text: string, source?: string | null) =>
     invoke<ImportResult>("import_links", { text, source: source ?? null }),
   importClipboard: () => invoke<ImportResult>("import_clipboard"),
