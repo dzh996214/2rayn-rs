@@ -22,21 +22,23 @@ interface ColumnDef {
   filterText?: boolean;
 }
 
+const ROWNUM_WIDTH = 38;
+
 const COLUMNS: ColumnDef[] = [
-  { key: "configType", label: "类型", width: 110, filterable: true, sortable: true },
-  { key: "remarks", label: "别名", width: 240, filterable: true, sortable: true },
-  { key: "address", label: "地址", width: 140, filterable: true, sortable: true },
-  { key: "port", label: "端口", width: 60, sortable: true },
-  { key: "network", label: "传输协议", width: 110, filterable: true, sortable: true },
-  { key: "streamSecurity", label: "TLS", width: 90, filterable: true, sortable: true },
-  { key: "subRemarks", label: "订阅分组", width: 110, filterable: true, sortable: true },
-  { key: "delay", label: "延迟 (ms)", width: 90, sortable: true, align: "right" },
-  { key: "speed", label: "速度 (MB/s)", width: 90 },
-  { key: "ipInfo", label: "IP 信息", width: 150 },
-  { key: "todayUp", label: "今日上传", width: 90 },
-  { key: "todayDown", label: "今日下载", width: 90 },
-  { key: "totalUp", label: "总上传", width: 90 },
-  { key: "totalDown", label: "总下载", width: 90 },
+  { key: "configType", label: "类型", width: 96, filterable: true, sortable: true },
+  { key: "remarks", label: "别名", width: 164, filterable: true, sortable: true },
+  { key: "address", label: "地址", width: 118, filterable: true, sortable: true },
+  { key: "port", label: "端口", width: 44, sortable: true },
+  { key: "network", label: "传输协议", width: 82, filterable: true, sortable: true },
+  { key: "streamSecurity", label: "TLS", width: 54, filterable: true, sortable: true },
+  { key: "subRemarks", label: "订阅分组", width: 86, filterable: true, sortable: true },
+  { key: "delay", label: "延迟 (ms)", width: 72, sortable: true, align: "right" },
+  { key: "speed", label: "速度 (MB/s)", width: 80 },
+  { key: "ipInfo", label: "IP 信息", width: 104 },
+  { key: "todayUp", label: "今日上传", width: 62 },
+  { key: "todayDown", label: "今日下载", width: 62 },
+  { key: "totalUp", label: "总上传", width: 58 },
+  { key: "totalDown", label: "总下载", width: 58 },
 ];
 
 interface Row {
@@ -672,7 +674,7 @@ export function ProfilesView({
   };
 
   const gridCols = COLUMNS.map((c) => colWidths[c.key] ?? c.width);
-  const totalWidth = 48 + gridCols.reduce((s, w) => s + w, 0);
+  const totalWidth = ROWNUM_WIDTH + gridCols.reduce((s, w) => s + w, 0);
 
   return (
     <div className="profiles">
@@ -735,7 +737,7 @@ export function ProfilesView({
         </button>
         <input
           className="tbx"
-          style={{ width: 200 }}
+          style={{ width: "calc(170 * var(--u))" }}
           placeholder="过滤器，按回车执行"
           title="过滤器，按回车执行"
           value={filterDraft}
@@ -781,11 +783,11 @@ export function ProfilesView({
           openRowMenu(e, null);
         }}
       >
-        <table className="grid" style={{ width: totalWidth }}>
+        <table className="grid" style={{ width: `calc(${totalWidth} * var(--u))` }}>
           <colgroup>
-            <col style={{ width: 48 }} />
+            <col style={{ width: `calc(${ROWNUM_WIDTH} * var(--u))` }} />
             {COLUMNS.map((c, i) => (
-              <col key={c.key} style={{ width: gridCols[i] }} />
+              <col key={c.key} style={{ width: `calc(${gridCols[i]} * var(--u))` }} />
             ))}
           </colgroup>
           <thead>
@@ -932,7 +934,7 @@ function ColumnFilterFlyout({
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
-    const w = 252;
+    const w = el.offsetWidth;
     const h = el.offsetHeight;
     let left = x;
     let top = y;

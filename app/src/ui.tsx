@@ -1,6 +1,12 @@
 import { ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ICONS } from "./icons";
 
+export function fontScale(): number {
+  const raw = getComputedStyle(document.documentElement).getPropertyValue("--font-size");
+  const px = parseFloat(raw);
+  return Number.isFinite(px) && px > 0 ? px / 12 : 1;
+}
+
 export function Icon({
   name,
   size,
@@ -15,7 +21,9 @@ export function Icon({
   const d = ICONS[name];
   if (!d) return null;
   const viewBox = name.startsWith("building_") ? "0 0 1024 1024" : "0 0 24 24";
-  const merged = size ? { width: size, height: size, ...style } : style;
+  const merged = size
+    ? { width: `calc(${size} * var(--u))`, height: `calc(${size} * var(--u))`, ...style }
+    : style;
   return (
     <svg
       className={`icon ${className ?? ""}`}
@@ -83,11 +91,12 @@ export function Combo({
   useLayoutEffect(() => {
     if (!open || !ref.current) return;
     const r = ref.current.getBoundingClientRect();
-    const w = Math.max(r.width, 120);
+    const scale = fontScale();
+    const w = Math.max(r.width, 120 * scale);
     let left = r.left;
     if (left + w > window.innerWidth - 8) left = window.innerWidth - 8 - w;
     let top = r.bottom + 2;
-    const estHeight = Math.min(60 * (window.innerHeight / 100), options.length * 32 + 10);
+    const estHeight = Math.min(60 * (window.innerHeight / 100), options.length * 26 * scale + 8);
     if (top + estHeight > window.innerHeight - 8) top = Math.max(8, r.top - estHeight - 2);
     setPos({ left, top, width: w });
   }, [open, options.length]);
@@ -116,7 +125,7 @@ export function Combo({
       <div
         ref={ref}
         className={`combo ${open ? "open" : ""} ${disabled ? "disabled" : ""}`}
-        style={width ? { width } : undefined}
+        style={width ? { width: typeof width === "number" ? `calc(${width} * var(--u))` : width } : undefined}
         title={title}
         tabIndex={disabled ? -1 : 0}
         onClick={() => !disabled && setOpen((v) => !v)}
@@ -195,9 +204,11 @@ export function MenuList({
     if (!el) return;
     const r = el.getBoundingClientRect();
     const sub = items.find((i) => i.key === openSub)?.submenu ?? [];
-    const estHeight = sub.reduce((s, i) => s + (i.separator ? 9 : 32), 8);
+    const scale = fontScale();
+    const estHeight = sub.reduce((s, i) => s + (i.separator ? 8 : 26) * scale, 8 * scale);
+    const subWidth = 190 * scale;
     let left = r.right - 2;
-    if (left + 220 > window.innerWidth - 8) left = Math.max(8, r.left - 218);
+    if (left + subWidth > window.innerWidth - 8) left = Math.max(8, r.left - subWidth + 2);
     let top = r.top - 4;
     if (top + estHeight > window.innerHeight - 8) top = Math.max(8, window.innerHeight - 8 - estHeight);
     setSubPos({ left, top });
@@ -351,7 +362,10 @@ export function Dialog({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className={`dialog ${className ?? ""}`} style={{ width: width ?? 560 }}>
+      <div
+        className={`dialog ${className ?? ""}`}
+        style={{ width: typeof width === "number" ? `calc(${width} * var(--u))` : width ?? "calc(560 * var(--u))" }}
+      >
         <div className="dialog-titlebar">
           <span className="dialog-title">{title}</span>
           <button type="button" className="icon-btn" onClick={onClose} title="关闭">

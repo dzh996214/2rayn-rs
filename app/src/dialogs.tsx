@@ -970,7 +970,7 @@ export function DnsSettingDialog({
           placeholder={"https://223.5.5.5/dns-query\nhttps://1.1.1.1/dns-query"}
         />
       </FormRow>
-      <div className="row" style={{ marginLeft: 162 }}>
+      <div className="row" style={{ marginLeft: "calc(152 * var(--u))" }}>
         <button
           type="button"
           className="btn btn-default"

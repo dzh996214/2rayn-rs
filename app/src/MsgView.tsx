@@ -124,7 +124,7 @@ export function MsgView({
       <div className="msg-toolbar">
         <input
           className="tbx"
-          style={{ width: 200 }}
+          style={{ width: "calc(170 * var(--u))" }}
           placeholder="过滤器 (支持正则)"
           title="过滤器 (支持正则)"
           value={filter}

@@ -1,6 +1,7 @@
 import { ReactNode, useEffect, useState } from "react";
 import { api, errorText, RouteRuleView, Settings, Snapshot } from "./api";
 import { Combo, Dialog, Switch } from "./ui";
+import { FONT_SIZE_OPTIONS } from "./fontSize";
 import { RulesetBadge, ToastFn } from "./dialogs";
 import {
   ROUTING_PRESET_ADS,
@@ -191,7 +192,7 @@ export function RoutingSettingDialog({
               spellCheck={false}
             />
           </Row>
-          <div className="row wrap" style={{ marginLeft: 162, marginBottom: 10 }}>
+          <div className="row wrap" style={{ marginLeft: "calc(152 * var(--u))", marginBottom: "calc(8 * var(--u))" }}>
             <button type="button" className="btn btn-default" onClick={() => appendPreset(ROUTING_PRESET_BYPASS)}>
               追加：绕过大陆规则
             </button>
@@ -277,11 +278,15 @@ export function RoutingSettingDialog({
 
 export function OptionSettingDialog({
   snap,
+  fontSize,
+  onFontSizeChange,
   onClose,
   refresh,
   toast,
 }: {
   snap: Snapshot;
+  fontSize: number;
+  onFontSizeChange: (n: number) => void;
   onClose: () => void;
   refresh: () => Promise<void>;
   toast: ToastFn;
@@ -534,6 +539,14 @@ export function OptionSettingDialog({
           </Row>
           <Row label="主界面布局方向 (需重启)">
             <Combo value={draft.main_layout} options={layoutOptions} onChange={(v) => set("main_layout", v)} width={180} />
+          </Row>
+          <Row label="字体大小" hint="即时生效并自动保存；界面各区域尺寸随字号等比缩放">
+            <Combo
+              value={String(fontSize)}
+              options={FONT_SIZE_OPTIONS}
+              onChange={(v) => onFontSizeChange(Number(v))}
+              width={180}
+            />
           </Row>
           <Row label="自动更新 Geo 文件的间隔 (小时)">
             <input className="tbx" value="0" disabled style={{ maxWidth: 100 }} />

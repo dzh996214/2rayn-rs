@@ -14,6 +14,14 @@ import {
   SubSettingDialog,
 } from "./dialogs";
 import { OptionSettingDialog, RoutingSettingDialog } from "./settingDialogs";
+import {
+  DEFAULT_FONT_SIZE,
+  FONT_SIZE_LABELS,
+  FONT_SIZE_OPTIONS,
+  FONT_SIZES,
+  loadFontSize,
+  saveFontSize,
+} from "./fontSize";
 
 type DialogState =
   | { kind: "addServer"; protocol: string; editing?: NodeInfo }
@@ -45,7 +53,7 @@ export default function App() {
   const [themeMenu, setThemeMenu] = useState<{ x: number; y: number } | null>(null);
   const [dialog, setDialog] = useState<DialogState | null>(null);
   const [themeMode, setThemeMode] = useState(() => localStorage.getItem("v2rayn.theme") ?? "system");
-  const [fontSize, setFontSize] = useState(() => Number(localStorage.getItem("v2rayn.fontsize") ?? "13") || 13);
+  const [fontSize, setFontSize] = useState(loadFontSize);
   const [split, setSplit] = useState(() => Number(localStorage.getItem("v2rayn.split") ?? "62") || 62);
   const [tabPage, setTabPage] = useState<"profiles" | "msg">("profiles");
   const pollRef = useRef(false);
@@ -96,7 +104,7 @@ export default function App() {
 
   useEffect(() => {
     document.documentElement.style.setProperty("--font-size", `${fontSize}px`);
-    localStorage.setItem("v2rayn.fontsize", String(fontSize));
+    saveFontSize(fontSize);
   }, [fontSize]);
 
   useEffect(() => {
@@ -293,6 +301,16 @@ export default function App() {
 
     const settingMenu: MenuItemDef[] = [
       { key: "option", label: "参数设置", onClick: () => setDialog({ kind: "optionSetting" }) },
+      {
+        key: "fontSize",
+        label: "字体大小",
+        submenu: FONT_SIZES.map((n) => ({
+          key: `fontSize-${n}`,
+          label: `${n}（${FONT_SIZE_LABELS[n]}）`,
+          checked: fontSize === n,
+          onClick: () => setFontSize(n),
+        })),
+      },
       { key: "routing", label: "路由设置", onClick: () => setDialog({ kind: "routingSetting" }) },
       { key: "dns", label: "DNS 设置", onClick: () => setDialog({ kind: "dnsSetting" }) },
       { key: "template", label: "完整配置模板设置", disabled: true, title: "当前版本不支持" },
@@ -412,7 +430,7 @@ export default function App() {
     { value: "light", label: "浅色" },
     { value: "dark", label: "深色" },
   ];
-  const fontOptions = [12, 13, 14, 15, 16].map((n) => ({ value: String(n), label: String(n) }));
+  const fontOptions = FONT_SIZE_OPTIONS;
 
 
   return (
@@ -576,11 +594,18 @@ export default function App() {
           />
           <div
             className="menu-pop"
-            style={{ position: "fixed", left: themeMenu.x, top: themeMenu.y, zIndex: 1500, width: 270, padding: 10 }}
+            style={{
+              position: "fixed",
+              left: themeMenu.x,
+              top: themeMenu.y,
+              zIndex: 1500,
+              width: "calc(240 * var(--u))",
+              padding: "calc(8 * var(--u))",
+            }}
             onMouseDown={(e) => e.stopPropagation()}
           >
-            <div className="form-row" style={{ marginBottom: 8 }}>
-              <div className="form-label" style={{ width: 90 }}>
+            <div className="form-row" style={{ marginBottom: "calc(6 * var(--u))" }}>
+              <div className="form-label" style={{ width: "calc(70 * var(--u))" }}>
                 主题
               </div>
               <div className="form-control">
@@ -589,18 +614,22 @@ export default function App() {
                 </div>
               </div>
             </div>
-            <div className="form-row" style={{ marginBottom: 8 }}>
-              <div className="form-label" style={{ width: 90 }}>
+            <div className="form-row" style={{ marginBottom: "calc(6 * var(--u))" }}>
+              <div className="form-label" style={{ width: "calc(70 * var(--u))" }}>
                 字体大小
               </div>
               <div className="form-control">
                 <div style={{ flex: 1 }}>
-                  <ThemeSelect value={String(fontSize)} options={fontOptions} onChange={(v) => setFontSize(Number(v) || 13)} />
+                  <ThemeSelect
+                    value={String(fontSize)}
+                    options={fontOptions}
+                    onChange={(v) => setFontSize(Number(v) || DEFAULT_FONT_SIZE)}
+                  />
                 </div>
               </div>
             </div>
             <div className="form-row" style={{ marginBottom: 0 }}>
-              <div className="form-label" style={{ width: 90 }}>
+              <div className="form-label" style={{ width: "calc(70 * var(--u))" }}>
                 语言
               </div>
               <div className="form-control">
@@ -642,7 +671,14 @@ export default function App() {
             <RoutingSettingDialog snap={snap} onClose={() => setDialog(null)} refresh={refresh} toast={toast} />
           )}
           {dialog.kind === "optionSetting" && (
-            <OptionSettingDialog snap={snap} onClose={() => setDialog(null)} refresh={refresh} toast={toast} />
+            <OptionSettingDialog
+              snap={snap}
+              fontSize={fontSize}
+              onFontSizeChange={setFontSize}
+              onClose={() => setDialog(null)}
+              refresh={refresh}
+              toast={toast}
+            />
           )}
           {dialog.kind === "dnsSetting" && (
             <DnsSettingDialog snap={snap} onClose={() => setDialog(null)} refresh={refresh} toast={toast} />
