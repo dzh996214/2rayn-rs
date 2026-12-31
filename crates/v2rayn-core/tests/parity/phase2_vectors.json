@@ -1,0 +1,188 @@
+{
+  "source": "_worker.js (EDTunnel line, Version 2026-12-15 15:09:14)",
+  "generatedBy": "tools/parity/gen_phase2_vectors.mjs",
+  "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811",
+  "password": "b831381d-6324-4d53-ad4f-8cda48b30811",
+  "xhttp": {
+    "headerName": "831381",
+    "key": "_cda48b",
+    "paddingVectors": [
+      {
+        "name": "missing_header_missing_query",
+        "headerValue": null,
+        "queryValue": null,
+        "expectedValid": true
+      },
+      {
+        "name": "missing_header_empty_query",
+        "headerValue": null,
+        "queryValue": "",
+        "expectedValid": true
+      },
+      {
+        "name": "missing_header_short_query",
+        "headerValue": null,
+        "queryValue": "abc",
+        "expectedValid": false
+      },
+      {
+        "name": "missing_header_valid_query_160",
+        "headerValue": null,
+        "queryValue": "q78Ze74jSVgVcdoveDU12T89Gbc3aXwtOxUFu5ur4joPmZopS50HErCx0ZYRS5GLgrap2FUDEhWHklsbwhwJSZkB4fOXyFKtmvc1EhqHyJS5U54BC5cPQlE5yRQT0n8p294rgtkNSXitU7U3cRmBSLu1YNOTo1iz",
+        "expectedValid": true
+      },
+      {
+        "name": "missing_header_invalid_long_query",
+        "headerValue": null,
+        "queryValue": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "expectedValid": true
+      },
+      {
+        "name": "raw_valid_base62_160",
+        "headerValue": "q78Ze74jSVgVcdoveDU12T89Gbc3aXwtOxUFu5ur4joPmZopS50HErCx0ZYRS5GLgrap2FUDEhWHklsbwhwJSZkB4fOXyFKtmvc1EhqHyJS5U54BC5cPQlE5yRQT0n8p294rgtkNSXitU7U3cRmBSLu1YNOTo1iz",
+        "queryValue": null,
+        "expectedValid": true
+      },
+      {
+        "name": "raw_valid_base62_200",
+        "headerValue": "ET81uvQ1mzCts1YFyvIx4lEfwRITIz65utahYBSHI18bCBmpoL6XgB6t29s9sZE7gzqJUFsrSTyXMvIDYxMjuRmNcXYB2RS3qN8Volw5yZGdKVQFMrQH0rojqlWJQ7uPeTm1qdOpMNc1ef0DUtcti1M7gh2xGLAT4V4ZeDqV0b2p4FaByhQF4pCB27Yv6HinEditOvOx",
+        "queryValue": null,
+        "expectedValid": true
+      },
+      {
+        "name": "raw_valid_zeros_1300",
+        "headerValue": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "queryValue": null,
+        "expectedValid": true
+      },
+      {
+        "name": "raw_valid_upper_1100",
+        "headerValue": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "queryValue": null,
+        "expectedValid": true
+      },
+      {
+        "name": "raw_invalid_zeros_100",
+        "headerValue": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "queryValue": null,
+        "expectedValid": false
+      },
+      {
+        "name": "raw_invalid_upper_100",
+        "headerValue": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "queryValue": null,
+        "expectedValid": false
+      },
+      {
+        "name": "raw_invalid_lower_100",
+        "headerValue": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "queryValue": null,
+        "expectedValid": false
+      },
+      {
+        "name": "raw_valid_lower_400",
+        "headerValue": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "queryValue": null,
+        "expectedValid": true
+      },
+      {
+        "name": "raw_invalid_long_1400",
+        "headerValue": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "queryValue": null,
+        "expectedValid": true
+      },
+      {
+        "name": "raw_invalid_bang_50",
+        "headerValue": "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!",
+        "queryValue": null,
+        "expectedValid": false
+      },
+      {
+        "name": "raw_invalid_upper_1200",
+        "headerValue": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "queryValue": null,
+        "expectedValid": true
+      },
+      {
+        "name": "url_query_valid",
+        "headerValue": "https://x.invalid/?_cda48b=q78Ze74jSVgVcdoveDU12T89Gbc3aXwtOxUFu5ur4joPmZopS50HErCx0ZYRS5GLgrap2FUDEhWHklsbwhwJSZkB4fOXyFKtmvc1EhqHyJS5U54BC5cPQlE5yRQT0n8p294rgtkNSXitU7U3cRmBSLu1YNOTo1iz",
+        "queryValue": null,
+        "expectedValid": true
+      },
+      {
+        "name": "url_query_valid_130",
+        "headerValue": "https://x.invalid/?_cda48b=ABI3i3eNKP43UJmVOb0VO7QNOXo9MxU3SJ2tQRu5oBq1qniHYNMxYrwpkrCP0LmfU3Kt6tubMHGtaLUvS36hgNAzOfwZ2pI1QbK9aTqhklelizIPudw1YbO9CxcRuZazYX",
+        "queryValue": null,
+        "expectedValid": true
+      },
+      {
+        "name": "url_query_invalid_short",
+        "headerValue": "https://x.invalid/?_cda48b=abc",
+        "queryValue": null,
+        "expectedValid": false
+      },
+      {
+        "name": "url_query_invalid_long",
+        "headerValue": "https://x.invalid/?_cda48b=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "queryValue": null,
+        "expectedValid": true
+      },
+      {
+        "name": "url_relative_query_valid",
+        "headerValue": "/?_cda48b=q78Ze74jSVgVcdoveDU12T89Gbc3aXwtOxUFu5ur4joPmZopS50HErCx0ZYRS5GLgrap2FUDEhWHklsbwhwJSZkB4fOXyFKtmvc1EhqHyJS5U54BC5cPQlE5yRQT0n8p294rgtkNSXitU7U3cRmBSLu1YNOTo1iz",
+        "queryValue": null,
+        "expectedValid": true
+      },
+      {
+        "name": "url_wrong_key_valid_raw",
+        "headerValue": "https://x.invalid/?other=q78Ze74jSVgVcdoveDU12T89Gbc3aXwtOxUFu5ur4joPmZopS50HErCx0ZYRS5GLgrap2FUDEhWHklsbwhwJSZkB4fOXyFKtmvc1EhqHyJS5U54BC5cPQlE5yRQT0n8p294rgtkNSXitU7U3cRmBSLu1YNOTo1iz",
+        "queryValue": null,
+        "expectedValid": true
+      },
+      {
+        "name": "url_query_empty_value",
+        "headerValue": "https://x.invalid/?_cda48b=",
+        "queryValue": null,
+        "expectedValid": false
+      },
+      {
+        "name": "header_takes_precedence_over_query",
+        "headerValue": "https://x.invalid/?_cda48b=abc",
+        "queryValue": "q78Ze74jSVgVcdoveDU12T89Gbc3aXwtOxUFu5ur4joPmZopS50HErCx0ZYRS5GLgrap2FUDEhWHklsbwhwJSZkB4fOXyFKtmvc1EhqHyJS5U54BC5cPQlE5yRQT0n8p294rgtkNSXitU7U3cRmBSLu1YNOTo1iz",
+        "expectedValid": false
+      }
+    ]
+  },
+  "shadowsocks": [
+    {
+      "method": "aes-128-gcm",
+      "keyLen": 16,
+      "saltLen": 16,
+      "password": "b831381d-6324-4d53-ad4f-8cda48b30811",
+      "masterKeyHex": "9df864028743e438755a322953475266",
+      "saltHex": "000102030405060708090a0b0c0d0e0f",
+      "subkeyHex": "9a61d798a28af619a1a74204216e3e86",
+      "lengthPlainHex": "0020",
+      "lengthCipherHex": "2988fa67005b642be34cad69ae8c5db83f23",
+      "payloadPlainHex": "68656c6c6f20736861646f77736f636b73206f76657220776562736f636b6574",
+      "payloadCipherHex": "f8f84288cd8971210cea6bea53637e1d6d145cc08c7ebd223e2d6886b221c96e156569e02a42bb53ee40ac1b6b585516",
+      "frameHex": "000102030405060708090a0b0c0d0e0f2988fa67005b642be34cad69ae8c5db83f23f8f84288cd8971210cea6bea53637e1d6d145cc08c7ebd223e2d6886b221c96e156569e02a42bb53ee40ac1b6b585516",
+      "nonceAfterHex": "020000000000000000000000"
+    },
+    {
+      "method": "aes-256-gcm",
+      "keyLen": 32,
+      "saltLen": 32,
+      "password": "b831381d-6324-4d53-ad4f-8cda48b30811",
+      "masterKeyHex": "9df864028743e438755a3229534752668302d679b018350e2dd6059906c6d5c1",
+      "saltHex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "subkeyHex": "c03593434a2eb040753ff48586625fe133cc4c13570ad7f44374076186dbf2e2",
+      "lengthPlainHex": "0020",
+      "lengthCipherHex": "099f8b45dd4273dbb469a65d7b77d88e3993",
+      "payloadPlainHex": "68656c6c6f20736861646f77736f636b73206f76657220776562736f636b6574",
+      "payloadCipherHex": "3314b5aaca96be4236fbe5add75db2a76e35255a2ffe2851870120fd6b9d9d182df414dea7f2f663c932adc544161e85",
+      "frameHex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f099f8b45dd4273dbb469a65d7b77d88e39933314b5aaca96be4236fbe5add75db2a76e35255a2ffe2851870120fd6b9d9d182df414dea7f2f663c932adc544161e85",
+      "nonceAfterHex": "020000000000000000000000"
+    }
+  ]
+}

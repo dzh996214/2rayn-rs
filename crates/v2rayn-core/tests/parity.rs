@@ -298,6 +298,7 @@ fn share_link_parsing() {
     let unsupported = format!("vless://{}@example.com:443?security=reality&type=ws&path=%2F", load_vectors().uuid);
     assert!(v2rayn_core::parse_share_link(&unsupported).is_err());
     let xhttp = format!("vless://{}@example.com:443?security=tls&type=xhttp&path=%2F", load_vectors().uuid);
-    assert!(v2rayn_core::parse_share_link(&xhttp).is_err());
+    let config = v2rayn_core::parse_share_link(&xhttp).expect("parse xhttp link");
+    assert_eq!(config.transport, v2rayn_core::proxy::TransportKind::Xhttp);
     let _ = Address::Domain("x".into());
 }

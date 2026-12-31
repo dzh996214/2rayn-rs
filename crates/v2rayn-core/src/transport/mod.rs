@@ -1,6 +1,10 @@
+mod grpc;
+mod h2;
+pub mod ss;
 mod stream;
 mod tls;
 pub mod ws;
+pub mod xhttp;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -8,6 +12,12 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::error::Result;
 
+pub use grpc::{encode_grpc_frame, GrpcReader, GrpcTransport, GrpcWriter};
+pub use h2::{h2_handshake, h2_open_post, h2_unary_request, H2RequestOptions, H2Transport};
+pub use ss::{
+    derive_master_key, derive_session_subkey, evp_bytes_to_key_md5, SsMethod, SsReader, SsTransport,
+    SsWriter, SS_MAX_CHUNK, SS_NONCE_LEN, SS_TAG_LEN,
+};
 pub use stream::{connect_tcp, StreamTransport};
 pub use tls::{build_client_tls_config, connect_tls, ensure_crypto_provider};
 pub use ws::{
@@ -27,6 +37,24 @@ pub trait TransportRead: Send + Unpin {
 pub trait TransportWrite: Send + Unpin {
     async fn send(&mut self, data: Bytes) -> Result<()>;
     async fn close(&mut self) -> Result<()>;
+}
+
+#[async_trait]
+impl TransportRead for Box<dyn TransportRead> {
+    async fn recv(&mut self) -> Result<Option<Bytes>> {
+        (**self).recv().await
+    }
+}
+
+#[async_trait]
+impl TransportWrite for Box<dyn TransportWrite> {
+    async fn send(&mut self, data: Bytes) -> Result<()> {
+        (**self).send(data).await
+    }
+
+    async fn close(&mut self) -> Result<()> {
+        (**self).close().await
+    }
 }
 
 pub trait Transport: Send {

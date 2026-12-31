@@ -5,7 +5,8 @@ use std::time::Duration;
 use anyhow::{bail, Context};
 use clap::{Parser, Subcommand};
 use v2rayn_core::{
-    parse_share_link, ProtocolConfig, ProxyConfig, ProxyOutbound, Socks5Auth, Socks5Server,
+    parse_share_link, parse_subscription_lenient, ProtocolConfig, ProxyConfig, ProxyOutbound,
+    Socks5Auth, Socks5Server, SubscriptionFormat,
 };
 
 #[derive(Parser)]
@@ -50,8 +51,17 @@ enum Commands {
         #[arg(long, default_value_t = 10)]
         connect_timeout: u64,
     },
-    /// Parse a vless:// or trojan:// share link and print the resolved configuration.
+    /// Parse a vless://, trojan:// or ss:// share link and print the resolved configuration.
     ParseLink { link: String },
+    /// Parse a subscription payload and print each resolved configuration.
+    ParseSub {
+        #[arg(long, help = "File containing the subscription payload")]
+        file: Option<PathBuf>,
+        #[arg(long, help = "Subscription payload as an argument")]
+        text: Option<String>,
+        #[arg(long, default_value = "auto", help = "auto, base64, plain, clash, surge, sing-box, shadowrocket")]
+        format: String,
+    },
 }
 
 #[tokio::main]
@@ -67,6 +77,38 @@ async fn main() -> anyhow::Result<()> {
         Commands::ParseLink { link } => {
             let config = parse_share_link(&link).context("parse share link")?;
             println!("{}", describe_config(&config));
+            Ok(())
+        }
+        Commands::ParseSub { file, text, format } => {
+            let content = match (file, text) {
+                (Some(path), None) => std::fs::read_to_string(&path)
+                    .with_context(|| format!("read subscription {}", path.display()))?,
+                (None, Some(text)) => text,
+                _ => bail!("pass exactly one of --file or --text"),
+            };
+            let format = match format.to_ascii_lowercase().as_str() {
+                "auto" => SubscriptionFormat::Auto,
+                "base64" => SubscriptionFormat::Base64,
+                "plain" => SubscriptionFormat::Plain,
+                "clash" => SubscriptionFormat::Clash,
+                "surge" => SubscriptionFormat::Surge,
+                "sing-box" | "singbox" | "json" => SubscriptionFormat::SingBox,
+                "shadowrocket" => SubscriptionFormat::Shadowrocket,
+                other => bail!("unsupported subscription format: {other}"),
+            };
+            let parsed = parse_subscription_lenient(&content, format);
+            for (i, config) in parsed.configs.iter().enumerate() {
+                if i > 0 {
+                    println!("---");
+                }
+                println!("{}", describe_config(config));
+            }
+            for err in &parsed.errors {
+                eprintln!("warning: {err}");
+            }
+            if parsed.configs.is_empty() {
+                bail!("no proxies parsed");
+            }
             Ok(())
         }
         Commands::Serve {
@@ -159,10 +201,30 @@ fn describe_config(config: &ProxyConfig) -> String {
     let protocol = match &config.protocol {
         ProtocolConfig::Vless { uuid } => format!("vless uuid={uuid}"),
         ProtocolConfig::Trojan { password } => format!("trojan password_len={}", password.len()),
+        ProtocolConfig::Shadowsocks { password, method } => format!(
+            "shadowsocks method={} password_len={}",
+            method.name(),
+            password.len()
+        ),
+    };
+    let transport = match config.transport {
+        v2rayn_core::proxy::TransportKind::Ws => "ws",
+        v2rayn_core::proxy::TransportKind::Xhttp => "xhttp",
+        v2rayn_core::proxy::TransportKind::Grpc => "grpc",
     };
     let (path, early) = config.ws_request_path();
+    let request_path = match config.transport {
+        v2rayn_core::proxy::TransportKind::Ws => path,
+        v2rayn_core::proxy::TransportKind::Xhttp => config.normalized_path(),
+        v2rayn_core::proxy::TransportKind::Grpc => config.grpc_path(),
+    };
+    let ech = config
+        .ech
+        .as_ref()
+        .map(|e| format!("{} via {}", e.sni.as_deref().unwrap_or("(server host)"), e.doh))
+        .unwrap_or_else(|| "(none)".to_string());
     format!(
-        "protocol: {protocol}\nserver: {}:{}\ntls: {}\nsni: {}\nalpn: {}\nws_path: {path}\nws_host: {}\nearly_data: {:?}\n",
+        "protocol: {protocol}\nserver: {}:{}\ntransport: {transport}\ntls: {}\nsni: {}\nalpn: {}\npath: {request_path}\nws_host: {}\nearly_data: {:?}\nech: {ech}\n",
         config.server,
         config.port,
         config.tls,

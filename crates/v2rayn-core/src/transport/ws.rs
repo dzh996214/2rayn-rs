@@ -19,16 +19,16 @@ pub const EARLY_DATA_MAX_HEADER_LEN: usize = (EARLY_DATA_MAX_BYTES * 4).div_ceil
 const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 const SEND_CHUNK: usize = 32 * 1024;
 
-pub(crate) const OP_CONT: u8 = 0x0;
-pub(crate) const OP_TEXT: u8 = 0x1;
-pub(crate) const OP_BINARY: u8 = 0x2;
-pub(crate) const OP_CLOSE: u8 = 0x8;
-pub(crate) const OP_PING: u8 = 0x9;
-pub(crate) const OP_PONG: u8 = 0xa;
+pub const OP_CONT: u8 = 0x0;
+pub const OP_TEXT: u8 = 0x1;
+pub const OP_BINARY: u8 = 0x2;
+pub const OP_CLOSE: u8 = 0x8;
+pub const OP_PING: u8 = 0x9;
+pub const OP_PONG: u8 = 0xa;
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
-pub(crate) struct WsFrame {
+pub struct WsFrame {
     pub fin: bool,
     pub opcode: u8,
     pub payload: Bytes,
@@ -44,7 +44,7 @@ async fn ensure_len<R: AsyncRead + Unpin>(read: &mut R, buf: &mut BytesMut, need
     Ok(())
 }
 
-pub(crate) async fn read_frame<R: AsyncRead + Unpin>(
+pub async fn read_frame<R: AsyncRead + Unpin>(
     read: &mut R,
     buf: &mut BytesMut,
 ) -> Result<Option<WsFrame>> {
@@ -102,7 +102,7 @@ pub(crate) async fn read_frame<R: AsyncRead + Unpin>(
     Ok(Some(WsFrame { fin, opcode, payload: payload.freeze() }))
 }
 
-pub(crate) fn encode_frame(opcode: u8, payload: &[u8], mask: bool) -> Vec<u8> {
+pub fn encode_frame(opcode: u8, payload: &[u8], mask: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(payload.len() + 14);
     out.push(0x80 | (opcode & 0x0f));
     let mask_bit = if mask { 0x80 } else { 0 };
@@ -131,7 +131,7 @@ pub(crate) fn encode_frame(opcode: u8, payload: &[u8], mask: bool) -> Vec<u8> {
     out
 }
 
-pub(crate) fn ws_accept(key: &str) -> String {
+pub fn ws_accept(key: &str) -> String {
     let mut hasher = Sha1::new();
     hasher.update(key.as_bytes());
     hasher.update(WS_GUID.as_bytes());

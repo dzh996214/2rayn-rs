@@ -7,23 +7,59 @@ use bytes::{Bytes, BytesMut};
 use crate::addr::TargetAddr;
 use crate::error::{Error, Result};
 use crate::outbound::Outbound;
+use crate::protocol::shadowsocks::ShadowsocksProtocol;
 use crate::protocol::trojan::TrojanProtocol;
 use crate::protocol::vless::VlessProtocol;
 use crate::protocol::{Command, ProxyProtocol};
+use crate::transport::ss::{derive_master_key, SsMethod, SsReader, SsWriter};
+use crate::transport::xhttp::{build_xhttp_padding_header, xhttp_identifiers};
 use crate::transport::{
-    build_client_tls_config, connect_tcp, connect_tls, ws_connect, AsyncStream, BoxedTransport,
-    Transport, TransportRead, TransportWrite, WsConnectOptions, EARLY_DATA_MAX_BYTES,
+    build_client_tls_config, connect_tcp, connect_tls, encode_grpc_frame, h2_open_post, ws_connect,
+    AsyncStream, BoxedTransport, GrpcTransport, H2RequestOptions, Transport, TransportRead,
+    TransportWrite, WsConnectOptions, EARLY_DATA_MAX_BYTES,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportKind {
+    Ws,
+    Xhttp,
+    Grpc,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EchConfigLink {
+    pub sni: Option<String>,
+    pub doh: String,
+}
+
+impl EchConfigLink {
+    /// Parses `SNI+DoH` (the Worker's `ech=` link parameter).
+    pub fn parse(value: &str) -> Self {
+        let trimmed = value.trim();
+        match trimmed.split_once('+') {
+            Some((sni, doh)) if !doh.is_empty() => Self {
+                sni: if sni.is_empty() { None } else { Some(sni.to_string()) },
+                doh: doh.to_string(),
+            },
+            _ => Self {
+                sni: None,
+                doh: trimmed.to_string(),
+            },
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProtocolConfig {
     Vless { uuid: String },
     Trojan { password: String },
+    Shadowsocks { password: String, method: SsMethod },
 }
 
 #[derive(Debug, Clone)]
 pub struct ProxyConfig {
     pub protocol: ProtocolConfig,
+    pub transport: TransportKind,
     pub server: String,
     pub port: u16,
     pub tls: bool,
@@ -35,12 +71,15 @@ pub struct ProxyConfig {
     pub ca_pem: Option<String>,
     pub connect_timeout: Duration,
     pub user_agent: Option<String>,
+    pub ech: Option<EchConfigLink>,
+    pub ech_config_list: Option<Vec<u8>>,
 }
 
 impl ProxyConfig {
     pub fn new(protocol: ProtocolConfig, server: impl Into<String>, port: u16) -> Self {
         Self {
             protocol,
+            transport: TransportKind::Ws,
             server: server.into(),
             port,
             tls: true,
@@ -52,6 +91,8 @@ impl ProxyConfig {
             ca_pem: None,
             connect_timeout: Duration::from_secs(10),
             user_agent: None,
+            ech: None,
+            ech_config_list: None,
         }
     }
 
@@ -64,6 +105,19 @@ impl ProxyConfig {
                 }
                 Ok(Arc::new(TrojanProtocol::new(password.clone())))
             }
+            ProtocolConfig::Shadowsocks { password, method } => Ok(Arc::new(
+                ShadowsocksProtocol::new(password.clone(), *method),
+            )),
+        }
+    }
+
+    pub fn xhttp_identifiers(&self) -> Result<(String, String)> {
+        match &self.protocol {
+            ProtocolConfig::Vless { uuid } => Ok(xhttp_identifiers(uuid)),
+            ProtocolConfig::Trojan { password } => Ok(xhttp_identifiers(password)),
+            ProtocolConfig::Shadowsocks { .. } => Err(Error::Config(
+                "xhttp transport does not support shadowsocks".into(),
+            )),
         }
     }
 
@@ -130,6 +184,46 @@ impl ProxyConfig {
         };
         (format!("{base}{query_str}"), limit)
     }
+
+    pub fn normalized_path(&self) -> String {
+        let mut path = self.ws_path.trim().to_string();
+        if path.is_empty() {
+            path.push('/');
+        }
+        if !path.starts_with('/') {
+            path.insert(0, '/');
+        }
+        path
+    }
+
+    pub fn grpc_path(&self) -> String {
+        let path = self.normalized_path();
+        let base = path.split('?').next().unwrap_or("/");
+        if base.is_empty() {
+            "/".to_string()
+        } else {
+            base.to_string()
+        }
+    }
+
+    pub fn host_header(&self) -> String {
+        let server_for_header = if self.server.contains(':') && !self.server.starts_with('[') {
+            format!("[{}]", self.server)
+        } else {
+            self.server.clone()
+        };
+        match &self.ws_host {
+            Some(host) => host.clone(),
+            None => {
+                let default_port = if self.tls { 443 } else { 80 };
+                if self.port == default_port {
+                    server_for_header
+                } else {
+                    format!("{server_for_header}:{}", self.port)
+                }
+            }
+        }
+    }
 }
 
 pub struct ProxyOutbound {
@@ -147,12 +241,22 @@ impl ProxyOutbound {
         if config.port == 0 {
             return Err(Error::Config("invalid server port".into()));
         }
+        if matches!(config.protocol, ProtocolConfig::Shadowsocks { .. })
+            && config.transport != TransportKind::Ws
+        {
+            return Err(Error::Config(
+                "shadowsocks is only supported over WebSocket".into(),
+            ));
+        }
         let protocol = config.build_protocol()?;
         let tls_config = if config.tls {
-            let alpn = if config.alpn.is_empty() {
-                vec!["http/1.1".to_string()]
-            } else {
+            let alpn = if !config.alpn.is_empty() {
                 config.alpn.clone()
+            } else {
+                match config.transport {
+                    TransportKind::Ws => vec!["http/1.1".to_string()],
+                    TransportKind::Xhttp | TransportKind::Grpc => vec!["h2".to_string()],
+                }
             };
             Some(build_client_tls_config(&alpn, config.ca_pem.as_deref())?)
         } else {
@@ -173,6 +277,30 @@ impl ProxyOutbound {
 
     pub fn config(&self) -> &ProxyConfig {
         &self.config
+    }
+
+    pub fn config_mut(&mut self) -> &mut ProxyConfig {
+        &mut self.config
+    }
+
+    /// Resolves the ECHConfigList from the configured `ech=SNI+DoH` source and stores it.
+    pub async fn prepare_ech(&mut self) -> Result<Option<Vec<u8>>> {
+        let Some(ech) = self.config.ech.clone() else {
+            return Ok(None);
+        };
+        let list = crate::dns::fetch_ech_config_list(&ech).await?;
+        self.config.ech_config_list = Some(list.clone());
+        Ok(Some(list))
+    }
+
+    fn authority(&self) -> String {
+        self.config.host_header()
+    }
+
+    fn user_agent(&self) -> String {
+        self.config.user_agent.clone().unwrap_or_else(|| {
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36".to_string()
+        })
     }
 
     async fn open_transport(
@@ -200,54 +328,111 @@ impl ProxyOutbound {
         } else {
             self.protocol.encode_request(target, command, initial_payload)?
         };
+
+        match self.config.transport {
+            TransportKind::Ws => {
+                self.open_ws(stream, request, header_only.len()).await
+            }
+            TransportKind::Xhttp => {
+                let (header_name, key) = self.config.xhttp_identifiers()?;
+                let header_value = build_xhttp_padding_header(&key);
+                let scheme = if self.config.tls { "https" } else { "http" };
+                let headers = vec![
+                    ("content-type".to_string(), "application/grpc".to_string()),
+                    (header_name, header_value),
+                    ("user-agent".to_string(), self.user_agent()),
+                ];
+                let opts = H2RequestOptions {
+                    scheme: scheme.to_string(),
+                    authority: self.authority(),
+                    path: self.config.normalized_path(),
+                    headers,
+                    initial_body: request,
+                };
+                let h2 = h2_open_post(stream, opts).await?;
+                let (reader, writer) = Box::new(h2).split();
+                Ok(self.wrap_proxy_stream(reader, writer))
+            }
+            TransportKind::Grpc => {
+                let scheme = if self.config.tls { "https" } else { "http" };
+                let headers = vec![
+                    ("content-type".to_string(), "application/grpc".to_string()),
+                    ("te".to_string(), "trailers".to_string()),
+                    ("user-agent".to_string(), self.user_agent()),
+                ];
+                let opts = H2RequestOptions {
+                    scheme: scheme.to_string(),
+                    authority: self.authority(),
+                    path: self.config.grpc_path(),
+                    headers,
+                    initial_body: encode_grpc_frame(&request),
+                };
+                let h2 = h2_open_post(stream, opts).await?;
+                let grpc = GrpcTransport::new(Box::new(h2));
+                let (reader, writer) = Box::new(grpc).split();
+                Ok(self.wrap_proxy_stream(reader, writer))
+            }
+        }
+    }
+
+    async fn open_ws(
+        &self,
+        stream: Box<dyn AsyncStream>,
+        request: Bytes,
+        header_len: usize,
+    ) -> Result<BoxedTransport> {
+        let ss_info = match &self.config.protocol {
+            ProtocolConfig::Shadowsocks { password, method } => Some((*method, password.clone())),
+            _ => None,
+        };
         let (path, early_limit) = self.config.ws_request_path();
         let mut early = None;
         let mut remainder = request.clone();
-        if let Some(limit) = early_limit {
-            let take = limit.min(request.len());
-            if take >= header_only.len() && take >= self.protocol.early_data_min_len() {
-                early = Some(request[..take].to_vec());
-                remainder = request.slice(take..);
-            }
-        }
-
-        let server_for_header = if self.config.server.contains(':')
-            && !self.config.server.starts_with('[')
-        {
-            format!("[{}]", self.config.server)
-        } else {
-            self.config.server.clone()
-        };
-        let host_header = match &self.config.ws_host {
-            Some(host) => host.clone(),
-            None => {
-                let default_port = if self.config.tls { 443 } else { 80 };
-                if self.config.port == default_port {
-                    server_for_header
-                } else {
-                    format!("{server_for_header}:{}", self.config.port)
+        if ss_info.is_none() {
+            if let Some(limit) = early_limit {
+                let take = limit.min(request.len());
+                if take >= header_len && take >= self.protocol.early_data_min_len() {
+                    early = Some(request[..take].to_vec());
+                    remainder = request.slice(take..);
                 }
             }
-        };
+        }
         let opts = WsConnectOptions {
-            host_header,
+            host_header: self.authority(),
             path,
             early_data: early,
-            user_agent: self.config.user_agent.clone(),
+            user_agent: Some(self.user_agent()),
         };
         let conn = ws_connect(stream, &opts).await?;
+        if let Some((method, password)) = ss_info {
+            let master_key = derive_master_key(&password, method);
+            let mut writer = SsWriter::new(conn.writer, method, master_key.clone());
+            if !remainder.is_empty() {
+                writer.send(remainder).await?;
+            }
+            let reader = SsReader::new(conn.reader, method, master_key);
+            return Ok(self.wrap_proxy_stream(Box::new(reader), Box::new(writer)));
+        }
         let mut writer = conn.writer;
         if !remainder.is_empty() {
             writer.send(remainder).await?;
         }
+        Ok(self.wrap_proxy_stream(Box::new(conn.reader), Box::new(writer)))
+    }
+
+    fn wrap_proxy_stream(
+        &self,
+        reader: Box<dyn TransportRead>,
+        writer: Box<dyn TransportWrite>,
+    ) -> BoxedTransport {
         let reader = ProxyReader {
-            inner: Box::new(conn.reader),
+            inner: reader,
             protocol: self.protocol.clone(),
             header_remaining: self.protocol.response_header_len(),
             buf: BytesMut::new(),
         };
-        let writer = ProxyWriter { inner: Box::new(writer) };
-        Ok(Box::new(ProxyStream { read: reader, write: writer }))
+        let writer = ProxyWriter { inner: writer };
+        Box::new(ProxyStream { read: reader, write: writer })
     }
 }
 
