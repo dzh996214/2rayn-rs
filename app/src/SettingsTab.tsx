@@ -186,7 +186,7 @@ export default function SettingsTab({
             />
           </div>
           <p className="hint">
-            均只监听 <code className="mono">127.0.0.1</code>：SOCKS5 默认 1080（RFC 1928），HTTP 代理默认 1081（支持
+            均只监听 <code className="mono">127.0.0.1</code>：SOCKS5 默认 10808（RFC 1928），HTTP 代理默认 10809（与 v2rayN 默认一致，支持
             CONNECT 与普通 HTTP 转发，填 0 关闭）；修改后在下次连接时生效。
           </p>
           <div className="form-row">

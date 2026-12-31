@@ -104,7 +104,7 @@ export default function App() {
   const connected = snap?.connected ?? false;
   const selectedNode = snap?.nodes.find((n) => n.id === snap?.selected_id) ?? null;
   const canConnect = !!selectedNode?.supported;
-  const listenAddr = snap?.listen_addr ?? `socks5://127.0.0.1:${snap?.settings.listen_port ?? 1080}`;
+  const listenAddr = snap?.listen_addr ?? `socks5://127.0.0.1:${snap?.settings.listen_port ?? 10808}`;
   const authOn = !!snap?.settings.socks_username;
 
   return (

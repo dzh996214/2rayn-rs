@@ -37,7 +37,7 @@ use http_inbound::HttpProxyServer;
 use routing::{parse_rules, rule_views, RouteRuleView, RoutingOutbound};
 
 const MAX_LOGS: usize = 400;
-const DEFAULT_LISTEN_PORT: u16 = 1080;
+const DEFAULT_LISTEN_PORT: u16 = 10808;
 const MAX_LATENCY_CONCURRENCY: usize = 6;
 
 fn now_ms() -> u64 {
@@ -115,7 +115,11 @@ fn default_test_timeout() -> u64 {
 }
 
 fn default_http_port() -> u16 {
-    1081
+    10809
+}
+
+fn default_system_proxy() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,7 +136,7 @@ pub struct Settings {
     pub test_url: String,
     #[serde(default = "default_test_timeout")]
     pub test_timeout_secs: u64,
-    #[serde(default)]
+    #[serde(default = "default_system_proxy")]
     pub system_proxy: bool,
     #[serde(default)]
     pub minimize_to_tray: bool,
@@ -148,12 +152,22 @@ pub struct Settings {
     pub use_doh: bool,
     #[serde(default)]
     pub preferred_ips: String,
-    #[serde(default)]
+    #[serde(default = "default_routing_enabled")]
     pub routing_enabled: bool,
-    #[serde(default)]
+    #[serde(default = "default_routing_rules")]
     pub routing_rules: String,
     #[serde(default)]
     pub tun_enabled: bool,
+}
+
+const DEFAULT_ROUTING_RULES: &str = "# 局域网与回环直连\nip:127.0.0.0/8,direct\nip:10.0.0.0/8,direct\nip:172.16.0.0/12,direct\nip:192.168.0.0/16,direct\nip:169.254.0.0/16,direct\n# 国内常见域名直连（绕过大陆）\ndomain:cn,direct\ndomain:baidu.com,direct\ndomain:qq.com,direct\ndomain:weixin.qq.com,direct\ndomain:tencent.com,direct\ndomain:taobao.com,direct\ndomain:tmall.com,direct\ndomain:alipay.com,direct\ndomain:alicdn.com,direct\ndomain:aliyun.com,direct\ndomain:aliyuncs.com,direct\ndomain:jd.com,direct\ndomain:163.com,direct\ndomain:126.com,direct\ndomain:bilibili.com,direct\ndomain:hdslb.com,direct\ndomain:zhihu.com,direct\ndomain:weibo.com,direct\ndomain:sina.com.cn,direct\ndomain:sohu.com,direct\ndomain:douyin.com,direct\ndomain:bytedance.com,direct\ndomain:toutiao.com,direct\ndomain:iqiyi.com,direct\ndomain:youku.com,direct\ndomain:meituan.com,direct\ndomain:xiaomi.com,direct\ndomain:huawei.com,direct\ndomain:12306.cn,direct\ndomain:gov.cn,direct\ndomain:edu.cn,direct";
+
+fn default_routing_enabled() -> bool {
+    true
+}
+
+fn default_routing_rules() -> String {
+    DEFAULT_ROUTING_RULES.to_string()
 }
 
 impl Default for Settings {
@@ -165,7 +179,7 @@ impl Default for Settings {
             socks_password: String::new(),
             test_url: default_test_url(),
             test_timeout_secs: default_test_timeout(),
-            system_proxy: false,
+            system_proxy: default_system_proxy(),
             minimize_to_tray: false,
             chain_proxy: String::new(),
             trojan_fallback: String::new(),
@@ -173,8 +187,8 @@ impl Default for Settings {
             doh_servers: String::new(),
             use_doh: false,
             preferred_ips: String::new(),
-            routing_enabled: false,
-            routing_rules: String::new(),
+            routing_enabled: default_routing_enabled(),
+            routing_rules: default_routing_rules(),
             tun_enabled: false,
         }
     }
@@ -2546,10 +2560,10 @@ proxies:
         )
         .unwrap();
         assert_eq!(store.settings.listen_port, 1080);
-        assert_eq!(store.settings.http_port, 1081);
+        assert_eq!(store.settings.http_port, 10809);
         assert_eq!(store.settings.test_url, "http://www.gstatic.com/generate_204");
         assert_eq!(store.settings.test_timeout_secs, 5);
-        assert!(!store.settings.system_proxy);
+        assert!(store.settings.system_proxy);
         assert!(!store.settings.minimize_to_tray);
         assert!(store.settings.socks_username.is_empty());
         assert!(store.settings.socks_password.is_empty());
@@ -2559,8 +2573,9 @@ proxies:
         assert!(store.settings.doh_servers.is_empty());
         assert!(!store.settings.use_doh);
         assert!(store.settings.preferred_ips.is_empty());
-        assert!(!store.settings.routing_enabled);
-        assert!(store.settings.routing_rules.is_empty());
+        assert!(store.settings.routing_enabled);
+        assert!(store.settings.routing_rules.contains("ip:192.168.0.0/16,direct"));
+        assert!(store.settings.routing_rules.contains("domain:cn,direct"));
         assert!(!store.settings.tun_enabled);
     }
 
@@ -2745,6 +2760,7 @@ proxies:
         let node = node_from_link(&link, None);
         assert!(node.supported, "node error: {:?}", node.error);
         let mut settings = Settings::default();
+        settings.routing_enabled = false;
         settings.chain_proxy = format!("socks5://127.0.0.1:{}", proxy_addr.port());
         let prepared = prepare_node_outbound(&node, &settings).await.unwrap();
         let outbound = prepared.outbound.clone();
@@ -2894,6 +2910,7 @@ proxies:
         assert!(node.supported, "node error: {:?}", node.error);
 
         let mut settings = Settings::default();
+        settings.routing_enabled = false;
         settings.trojan_fallback = format!("trojan://{VLESS_UUID}@127.0.0.1:{trojan_port}");
         let prepared = prepare_node_outbound(&node, &settings).await.unwrap();
         let outbound = prepared.outbound.clone();
@@ -2902,6 +2919,7 @@ proxies:
 
         // ProxyIP fallback: direct connect to a dead target fails, so the candidate echo server is used.
         let mut settings = Settings::default();
+        settings.routing_enabled = false;
         settings.proxy_ips = format!("127.0.0.1:{}", echo_addr.port());
         let prepared = prepare_node_outbound(&node, &settings).await.unwrap();
         let outbound = prepared.outbound.clone();

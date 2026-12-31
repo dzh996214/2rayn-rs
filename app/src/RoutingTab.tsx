@@ -22,6 +22,39 @@ ip:172.16.0.0/12,direct
 ip:192.168.0.0/16,direct
 ip:169.254.0.0/16,direct`;
 
+const PRESET_CN = `# 国内常见域名直连（绕过大陆）
+domain:cn,direct
+domain:baidu.com,direct
+domain:qq.com,direct
+domain:weixin.qq.com,direct
+domain:tencent.com,direct
+domain:taobao.com,direct
+domain:tmall.com,direct
+domain:alipay.com,direct
+domain:alicdn.com,direct
+domain:aliyun.com,direct
+domain:aliyuncs.com,direct
+domain:jd.com,direct
+domain:163.com,direct
+domain:126.com,direct
+domain:bilibili.com,direct
+domain:hdslb.com,direct
+domain:zhihu.com,direct
+domain:weibo.com,direct
+domain:sina.com.cn,direct
+domain:sohu.com,direct
+domain:douyin.com,direct
+domain:bytedance.com,direct
+domain:toutiao.com,direct
+domain:iqiyi.com,direct
+domain:youku.com,direct
+domain:meituan.com,direct
+domain:xiaomi.com,direct
+domain:huawei.com,direct
+domain:12306.cn,direct
+domain:gov.cn,direct
+domain:edu.cn,direct`;
+
 const PRESET_ADS = `# 常见广告域名拦截
 keyword:doubleclick,block
 keyword:googlesyndication,block
@@ -112,7 +145,7 @@ export default function RoutingTab({ snap, setSnap, setNotice }: Props) {
             <div>
               <div className="form-title">按目标分流（域名 / IP / CIDR → 直连 / 代理 / 阻止）</div>
               <div className="form-desc">
-                启用后每个连接（SOCKS5 / HTTP 入站与延迟测试）先按规则匹配目标地址：直连走本机网络，阻止直接拒绝，代理走节点出站链；未命中任何规则时走代理。
+                启用后每个连接（SOCKS5 / HTTP 入站、TUN 与延迟测试）先按规则匹配目标地址：直连走本机网络，阻止直接拒绝，代理走节点出站链；未命中任何规则时走代理。
               </div>
             </div>
             <button
@@ -146,6 +179,9 @@ export default function RoutingTab({ snap, setSnap, setNotice }: Props) {
             </button>
             <button className="ghost-btn" onClick={() => appendPreset(PRESET_LAN)}>
               追加：局域网直连
+            </button>
+            <button className="ghost-btn" onClick={() => appendPreset(PRESET_CN)}>
+              追加：国内域名直连
             </button>
             <button className="ghost-btn" onClick={() => appendPreset(PRESET_ADS)}>
               追加：广告拦截
