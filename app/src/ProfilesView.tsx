@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   api,
   copyText,
@@ -8,7 +8,8 @@ import {
   Snapshot,
   NodeInfo,
 } from "./api";
-import { Combo, fontScale, Icon, MenuItemDef, PopupMenu } from "./ui";
+import { Combo, Icon, MenuItemDef, PopupMenu, fontScale } from "./ui";
+import { useT } from "./i18n";
 
 export type ToastFn = (kind: "ok" | "err" | "info", text: string) => void;
 
@@ -31,7 +32,7 @@ const COLUMNS: ColumnDef[] = [
   { key: "port", label: "端口", width: 44, sortable: true },
   { key: "network", label: "传输协议", width: 82, filterable: true, sortable: true },
   { key: "streamSecurity", label: "TLS", width: 54, filterable: true, sortable: true },
-  { key: "subRemarks", label: "订阅分组", width: 86, filterable: true, sortable: true },
+  { key: "subRemarks", label: "分组", width: 86, filterable: true, sortable: true },
   { key: "delay", label: "延迟 (ms)", width: 72, sortable: true, align: "right" },
   { key: "speed", label: "速度 (MB/s)", width: 80 },
   { key: "ipInfo", label: "IP 信息", width: 104 },
@@ -43,6 +44,55 @@ const COLUMNS: ColumnDef[] = [
 
 const VIRTUAL_THRESHOLD = 80;
 const OVERSCAN = 8;
+
+const DEFAULT_COLUMN_ORDER = COLUMNS.map((c) => c.key);
+const COLUMN_PREFS_KEY = "v2rayn.columns.v1";
+
+interface ColumnPrefs {
+  order: string[];
+  hidden: string[];
+  widths: Record<string, number>;
+}
+
+function normalizeColumnPrefs(raw: unknown): ColumnPrefs {
+  const p = (raw ?? {}) as Partial<ColumnPrefs>;
+  const rawOrder = Array.isArray(p.order) ? p.order.filter((k): k is string => typeof k === "string") : [];
+  const order = [
+    ...rawOrder.filter((k) => DEFAULT_COLUMN_ORDER.includes(k)),
+    ...DEFAULT_COLUMN_ORDER.filter((k) => !rawOrder.includes(k)),
+  ];
+  const hidden = Array.isArray(p.hidden)
+    ? p.hidden.filter((k): k is string => typeof k === "string" && DEFAULT_COLUMN_ORDER.includes(k))
+    : [];
+  const widths: Record<string, number> = {};
+  if (p.widths && typeof p.widths === "object") {
+    for (const [k, v] of Object.entries(p.widths)) {
+      const n = Number(v);
+      if (DEFAULT_COLUMN_ORDER.includes(k) && Number.isFinite(n)) {
+        widths[k] = Math.round(Math.min(800, Math.max(28, n)));
+      }
+    }
+  }
+  return { order, hidden, widths };
+}
+
+function loadColumnPrefs(): ColumnPrefs {
+  try {
+    const raw = localStorage.getItem(COLUMN_PREFS_KEY);
+    if (raw) return normalizeColumnPrefs(JSON.parse(raw));
+  } catch {
+    /* ignore */
+  }
+  return { order: DEFAULT_COLUMN_ORDER, hidden: [], widths: {} };
+}
+
+function saveColumnPrefs(prefs: ColumnPrefs): void {
+  try {
+    localStorage.setItem(COLUMN_PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    /* ignore */
+  }
+}
 
 interface Row {
   node: NodeInfo;
@@ -164,6 +214,7 @@ export function ProfilesView({
   onShare: (node: NodeInfo) => void;
   showTesting?: boolean;
 }) {
+  const { t } = useT();
   const [filterDraft, setFilterDraft] = useState("");
   const [filterText, setFilterText] = useState("");
   const [colFilters, setColFilters] = useState<Record<string, Set<string>>>({});
@@ -177,10 +228,12 @@ export function ProfilesView({
     x: number;
     y: number;
   } | null>(null);
-  const [colWidths, setColWidths] = useState<Record<string, number>>({});
+  const [colPrefs, setColPrefs] = useState<ColumnPrefs>(loadColumnPrefs);
+  const [colManagerAnchor, setColManagerAnchor] = useState<{ left: number; top: number } | null>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportH, setViewportH] = useState(0);
   const gridRef = useRef<HTMLDivElement>(null);
+  const filterRef = useRef<HTMLInputElement>(null);
   const lastClickedRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -192,6 +245,26 @@ export function ProfilesView({
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
+
+  useEffect(() => {
+    saveColumnPrefs(colPrefs);
+  }, [colPrefs]);
+
+  const orderedColumns = useMemo(
+    () =>
+      colPrefs.order
+        .map((k) => COLUMNS.find((c) => c.key === k))
+        .filter((c): c is ColumnDef => !!c),
+    [colPrefs.order],
+  );
+  const visibleColumns = useMemo(
+    () => orderedColumns.filter((c) => !colPrefs.hidden.includes(c.key)),
+    [orderedColumns, colPrefs.hidden],
+  );
+  const columnWidth = useCallback(
+    (c: ColumnDef) => colPrefs.widths[c.key] ?? c.width,
+    [colPrefs.widths],
+  );
 
   const subNames = useMemo(() => {
     const map = new Map<string, string>();
@@ -317,9 +390,9 @@ export function ProfilesView({
         }
       }
       const ok = await copyText(payload);
-      toast(ok ? "ok" : "err", ok ? "已复制分享链接至剪贴板" : "复制到剪贴板失败");
+      toast(ok ? "ok" : "err", ok ? t("已复制分享链接至剪贴板") : t("复制到剪贴板失败"));
     },
-    [allRows, toast],
+    [allRows, toast, t],
   );
 
   const exportFullConfig = useCallback(
@@ -327,26 +400,26 @@ export function ProfilesView({
       try {
         if (toFile) {
           const path = await api.exportNodeConfigToFile(id);
-          toast("ok", `已导出完整配置到 ${path}`);
+          toast("ok", t("已导出完整配置到 {path}", { path }));
         } else {
           const text = await api.exportNodeConfig(id);
           const ok = await copyText(text);
-          toast(ok ? "ok" : "err", ok ? "已导出完整配置至剪贴板" : "复制到剪贴板失败");
+          toast(ok ? "ok" : "err", ok ? t("已导出完整配置至剪贴板") : t("复制到剪贴板失败"));
         }
       } catch (e) {
         toast("err", errorText(e));
       }
     },
-    [toast],
+    [toast, t],
   );
 
   const removeSelected = useCallback(
     async (ids: string[]) => {
       if (ids.length === 0) return;
-      await run(() => api.removeNodes(ids), `已移除 ${ids.length} 个节点`);
+      await run(() => api.removeNodes(ids), t("已移除 {count} 个节点", { count: ids.length }));
       setSelectedIds(new Set());
     },
-    [run],
+    [run, t],
   );
 
   const moveNode = useCallback(
@@ -357,12 +430,12 @@ export function ProfilesView({
   );
 
   const sortByDelay = useCallback(async () => {
-    await run(() => api.sortNodesByDelay(), "已按测试结果排序");
-  }, [run]);
+    await run(() => api.sortNodesByDelay(), t("已按测试结果排序"));
+  }, [run, t]);
 
   const removeInvalid = useCallback(async () => {
-    await run(() => api.removeInvalidNodes(), "已按测试结果移除无效节点");
-  }, [run]);
+    await run(() => api.removeInvalidNodes(), t("已按测试结果移除无效节点"));
+  }, [run, t]);
 
   const openRowMenu = useCallback(
     (e: React.MouseEvent, row: Row | null) => {
@@ -391,19 +464,26 @@ export function ProfilesView({
           disabled: !single,
           onClick: () => firstId && void run(() => api.moveNodeToSub(firstId, s.id)),
         })),
-        { key: "sub-none", label: "无分组", disabled: !single, onClick: () => firstId && void run(() => api.moveNodeToSub(firstId, null)) },
+        {
+          key: "sub-none",
+          label: t("无分组"),
+          disabled: !single,
+          onClick: () => firstId && void run(() => api.moveNodeToSub(firstId, null)),
+        },
       ];
       const items: MenuItemDef[] = [
         {
           key: "setDefault",
-          label: "设为活动",
+          label: t("设为活动"),
+          icon: "Play",
           shortcut: "Enter",
           disabled: !single,
           onClick: () => firstId && void setActive(firstId),
         },
         {
           key: "edit",
-          label: "编辑",
+          label: t("编辑"),
+          icon: "Edit",
           shortcut: "Ctrl+D",
           disabled: !single,
           onClick: () => {
@@ -411,58 +491,101 @@ export function ProfilesView({
             if (r) onEditServer(r.node);
           },
         },
-        { key: "clone", label: "克隆所选", disabled: !anySelected, onClick: () => firstId && void run(() => api.cloneNode(firstId)) },
+        {
+          key: "clone",
+          label: t("克隆所选"),
+          icon: "Copy",
+          disabled: !anySelected,
+          onClick: () => firstId && void run(() => api.cloneNode(firstId)),
+        },
         {
           key: "remove",
-          label: "移除所选 (多选)",
-          shortcut: "Back",
+          label: t("移除所选 (多选)"),
+          icon: "Delete",
+          shortcut: "Del",
+          danger: true,
           disabled: !anySelected,
           onClick: () => void removeSelected(ids),
         },
-        { key: "dedup", label: "移除重复", onClick: () => void run(() => api.removeDuplicateNodes()) },
-        { key: "insecure", label: "移除不安全的配置", onClick: () => void run(() => api.removeInsecureNodes()) },
-        { key: "invalid", label: "按测试结果移除无效", disabled: !hasLatency, onClick: () => void removeInvalid() },
+        { key: "dedup", label: t("移除重复"), icon: "MinusCircle", onClick: () => void run(() => api.removeDuplicateNodes()) },
+        {
+          key: "insecure",
+          label: t("移除不安全的配置"),
+          icon: "MinusCircle",
+          onClick: () => void run(() => api.removeInsecureNodes()),
+        },
+        {
+          key: "invalid",
+          label: t("按测试结果移除无效"),
+          icon: "MinusCircle",
+          disabled: !hasLatency,
+          onClick: () => void removeInvalid(),
+        },
         { key: "s1", separator: true },
         {
           key: "tcping",
-          label: "测试延迟 Tcping (多选)",
+          label: t("测试延迟 Tcping (多选)"),
+          icon: "building_ping",
           shortcut: "Ctrl+O",
           disabled: !anySelected,
           onClick: () => void testTcping(ids),
         },
         {
           key: "realping",
-          label: "测试真连接延迟 (多选)",
+          label: t("测试真连接延迟 (多选)"),
+          icon: "Bolt",
           shortcut: "Ctrl+R",
           disabled: !anySelected,
           onClick: () => void testRealPing(ids),
         },
-        { key: "speed", label: "测试速度 (多选)", shortcut: "Ctrl+T", disabled: true, title: "当前版本暂不支持测速" },
-        { key: "udp", label: "测试 UDP 延迟 (多选)", disabled: true, title: "当前版本暂不支持 UDP 测试" },
-        { key: "sortResult", label: "按测试结果排序", disabled: !hasLatency, onClick: () => void sortByDelay() },
+        {
+          key: "speed",
+          label: t("测试速度 (多选)"),
+          icon: "Wifi",
+          shortcut: "Ctrl+T",
+          disabled: true,
+          title: t("当前版本暂不支持测速"),
+        },
+        {
+          key: "udp",
+          label: t("测试 UDP 延迟 (多选)"),
+          icon: "Wifi",
+          disabled: true,
+          title: t("当前版本暂不支持 UDP 测试"),
+        },
+        {
+          key: "sortResult",
+          label: t("按测试结果排序"),
+          icon: "Sort",
+          disabled: !hasLatency,
+          onClick: () => void sortByDelay(),
+        },
         { key: "s2", separator: true },
-        { key: "moveGroup", label: "移至订阅分组", submenu: subMenu },
+        { key: "moveGroup", label: t("移至订阅分组"), icon: "Folder", submenu: subMenu },
         {
           key: "moveTo",
-          label: "移至上下",
+          label: t("移至上下"),
+          icon: "ArrowUp",
           disabled: !single,
           submenu: [
-            { key: "top", label: "上移至顶", shortcut: "T", onClick: () => firstId && void moveNode(firstId, "top") },
-            { key: "up", label: "上移", shortcut: "U", onClick: () => firstId && void moveNode(firstId, "up") },
-            { key: "down", label: "下移", shortcut: "D", onClick: () => firstId && void moveNode(firstId, "down") },
-            { key: "bottom", label: "下移至底", shortcut: "B", onClick: () => firstId && void moveNode(firstId, "bottom") },
+            { key: "top", label: t("上移至顶"), shortcut: "T", onClick: () => firstId && void moveNode(firstId, "top") },
+            { key: "up", label: t("上移"), shortcut: "U", onClick: () => firstId && void moveNode(firstId, "up") },
+            { key: "down", label: t("下移"), shortcut: "D", onClick: () => firstId && void moveNode(firstId, "down") },
+            { key: "bottom", label: t("下移至底"), shortcut: "B", onClick: () => firstId && void moveNode(firstId, "bottom") },
           ],
         },
         {
           key: "selectAll",
-          label: "全选",
+          label: t("全选"),
+          icon: "List",
           shortcut: "Ctrl+A",
           onClick: () => setSelectedIds(new Set(visibleRows.map((r) => r.node.id))),
         },
         { key: "s3", separator: true },
         {
           key: "share",
-          label: "分享",
+          label: t("分享"),
+          icon: "Share",
           shortcut: "Ctrl+F",
           disabled: !single,
           onClick: () => {
@@ -472,45 +595,52 @@ export function ProfilesView({
         },
         {
           key: "export",
-          label: "导出",
+          label: t("导出"),
+          icon: "Download",
           disabled: !anySelected,
           submenu: [
             {
               key: "exportFile",
-              label: "导出所选完整配置",
+              label: t("导出所选完整配置"),
               disabled: !single,
               onClick: () => firstId && void exportFullConfig(firstId, true),
             },
             {
               key: "exportClip",
-              label: "导出所选完整配置至剪贴板",
+              label: t("导出所选完整配置至剪贴板"),
               disabled: !single,
               onClick: () => firstId && void exportFullConfig(firstId, false),
             },
             { key: "s", separator: true },
             {
               key: "shareLinks",
-              label: "导出分享链接至剪贴板 (多选)",
+              label: t("导出分享链接至剪贴板 (多选)"),
               shortcut: "Ctrl+C",
               onClick: () => void copyShareLinks(ids, false),
             },
             {
               key: "shareLinksB64",
-              label: "导出分享链接至剪贴板 (多选) Base64 编码",
+              label: t("导出分享链接至剪贴板 (多选) Base64 编码"),
               onClick: () => void copyShareLinks(ids, true),
             },
-            { key: "inner", label: "导出 v2rayN 内部分享链接至剪贴板 (多选)", disabled: true, title: "当前版本暂不支持" },
+            {
+              key: "inner",
+              label: t("导出 v2rayN 内部分享链接至剪贴板 (多选)"),
+              disabled: true,
+              title: t("当前版本暂不支持"),
+            },
           ],
         },
         { key: "s4", separator: true },
         {
           key: "genGroup",
-          label: "一键生成策略组",
+          label: t("一键生成策略组"),
+          icon: "Layers",
           disabled: true,
-          title: "当前版本暂不支持策略组",
+          title: t("当前版本暂不支持策略组"),
           submenu: [
-            { key: "genAll", label: "全部配置项", disabled: true },
-            { key: "genRegion", label: "按地区分组", disabled: true },
+            { key: "genAll", label: t("全部配置项"), disabled: true },
+            { key: "genRegion", label: t("按地区分组"), disabled: true },
           ],
         },
       ];
@@ -535,6 +665,7 @@ export function ProfilesView({
       onShare,
       exportFullConfig,
       copyShareLinks,
+      t,
     ],
   );
 
@@ -573,6 +704,14 @@ export function ProfilesView({
     const cur = currentId ?? visibleRows[0]?.node.id ?? null;
     const ids = targetIds(cur ? [cur] : []);
     if (e.ctrlKey || e.metaKey) {
+      if (e.shiftKey) {
+        if (e.key.toLowerCase() === "f") {
+          e.preventDefault();
+          filterRef.current?.focus();
+          filterRef.current?.select();
+        }
+        return;
+      }
       switch (e.key.toLowerCase()) {
         case "a":
           e.preventDefault();
@@ -684,12 +823,139 @@ export function ProfilesView({
     if (visibleRows.length === 0) return;
     void run(async () => {
       const count = await api.testTcping(visibleRows.map((r) => r.node.id));
-      toast("info", `开始 Tcping 测试 ${count} 个节点`);
+      toast("info", t("开始 Tcping 测试 {count} 个节点", { count }));
     });
   };
 
-  const gridCols = COLUMNS.map((c) => colWidths[c.key] ?? c.width);
-  const totalWidth = ROWNUM_WIDTH + gridCols.reduce((s, w) => s + w, 0);
+  const startColResize = (e: React.MouseEvent, col: ColumnDef) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const startX = e.clientX;
+    const startW = colPrefs.widths[col.key] ?? col.width;
+    const scale = fontScale() || 1;
+    document.body.classList.add("col-resizing");
+    const onMove = (ev: MouseEvent) => {
+      const next = Math.round(Math.min(800, Math.max(28, startW + (ev.clientX - startX) / scale)));
+      setColPrefs((prev) => ({ ...prev, widths: { ...prev.widths, [col.key]: next } }));
+    };
+    const onUp = () => {
+      document.body.classList.remove("col-resizing");
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  const toggleColumn = (key: string) => {
+    setColPrefs((prev) => {
+      const hidden = prev.hidden.includes(key)
+        ? prev.hidden.filter((k) => k !== key)
+        : [...prev.hidden, key];
+      return { ...prev, hidden };
+    });
+  };
+
+  const reorderColumn = (fromKey: string, toKey: string) => {
+    if (fromKey === toKey) return;
+    setColPrefs((prev) => {
+      const order = [...prev.order];
+      const from = order.indexOf(fromKey);
+      const to = order.indexOf(toKey);
+      if (from < 0 || to < 0) return prev;
+      order.splice(from, 1);
+      order.splice(to, 0, fromKey);
+      return { ...prev, order };
+    });
+  };
+
+  const moveColumnBy = (key: string, delta: number) => {
+    setColPrefs((prev) => {
+      const order = [...prev.order];
+      const idx = order.indexOf(key);
+      const next = idx + delta;
+      if (idx < 0 || next < 0 || next >= order.length) return prev;
+      [order[idx], order[next]] = [order[next], order[idx]];
+      return { ...prev, order };
+    });
+  };
+
+  const resetColumns = () => {
+    setColPrefs({ order: DEFAULT_COLUMN_ORDER, hidden: [], widths: {} });
+  };
+
+  const totalWidth = ROWNUM_WIDTH + visibleColumns.reduce((s, c) => s + columnWidth(c), 0);
+
+  const renderCell = (key: string, row: Row) => {
+    switch (key) {
+      case "configType":
+        return (
+          <td key={key} title={row.configType}>
+            {row.configType}
+          </td>
+        );
+      case "remarks":
+        return (
+          <td key={key} title={row.remarks}>
+            <div className="remarks-cell">
+              {row.active && <span className="tag">{t("活动")}</span>}
+              {!row.node.supported && (
+                <span className="unsupported-dot" title={row.node.error ?? t("当前核心不支持")}>
+                  ⚠
+                </span>
+              )}
+              <span className="remarks-text">{row.remarks}</span>
+            </div>
+          </td>
+        );
+      case "address":
+        return (
+          <td key={key} title={row.address}>
+            {row.address}
+          </td>
+        );
+      case "port":
+        return <td key={key} className="num-inline">{row.port}</td>;
+      case "network":
+        return (
+          <td key={key} title={row.network}>
+            {row.network}
+          </td>
+        );
+      case "streamSecurity":
+        return <td key={key}>{row.streamSecurity}</td>;
+      case "subRemarks":
+        return (
+          <td key={key} title={row.subRemarks}>
+            {row.subRemarks}
+          </td>
+        );
+      case "delay":
+        return (
+          <td key={key} className="delay" style={{ color: delayColor(row) }}>
+            {row.testing ? "…" : row.delayVal}
+          </td>
+        );
+      case "speed":
+        return <td key={key}>{row.speedVal}</td>;
+      case "ipInfo":
+        return (
+          <td key={key} title={row.ipInfo}>
+            {row.ipInfo}
+          </td>
+        );
+      case "todayUp":
+        return <td key={key} className="num">{row.todayUp}</td>;
+      case "todayDown":
+        return <td key={key} className="num">{row.todayDown}</td>;
+      case "totalUp":
+        return <td key={key} className="num">{row.totalUp}</td>;
+      case "totalDown":
+        return <td key={key} className="num">{row.totalDown}</td>;
+      default:
+        return <td key={key} />;
+    }
+  };
 
   const scale = fontScale();
   const ROW_HEIGHT = Math.max(1, Math.round(26 * scale));
@@ -728,14 +994,17 @@ export function ProfilesView({
               items: [
                 {
                   key: "editSub",
-                  label: "编辑",
+                  label: t("编辑"),
+                  icon: "Edit",
                   disabled: selectedSub === "all",
                   onClick: () => onEditSub(selectedSub),
                 },
-                { key: "addSub", label: "添加", onClick: onAddSub },
+                { key: "addSub", label: t("添加"), icon: "Plus", onClick: onAddSub },
                 {
                   key: "delSub",
-                  label: "删除",
+                  label: t("删除"),
+                  icon: "Delete",
+                  danger: true,
                   disabled: selectedSub === "all",
                   onClick: () => onDeleteSub(selectedSub),
                 },
@@ -748,7 +1017,7 @@ export function ProfilesView({
             className={`group-chip ${selectedSub === "all" ? "active" : ""}`}
             onClick={() => setSelectedSub("all")}
           >
-            所有
+            {t("所有")}
           </button>
           {snap.subscriptions.map((s) => (
             <button
@@ -765,47 +1034,67 @@ export function ProfilesView({
         <button
           type="button"
           className="icon-btn"
-          title="编辑"
+          title={t("编辑")}
           disabled={selectedSub === "all"}
           onClick={() => selectedSub !== "all" && onEditSub(selectedSub)}
         >
           <Icon name="Edit" />
         </button>
-        <button type="button" className="icon-btn" title="添加" onClick={onAddSub}>
+        <button type="button" className="icon-btn" title={t("添加")} onClick={onAddSub}>
           <Icon name="Plus" />
         </button>
-        <input
-          className="tbx"
-          style={{ width: "calc(170 * var(--u))" }}
-          placeholder="过滤器，按回车执行"
-          title="过滤器，按回车执行"
-          value={filterDraft}
-          onChange={(e) => {
-            setFilterDraft(e.target.value);
-            if (e.target.value === "") setFilterText("");
-          }}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") {
-              setFilterText(filterDraft);
-              gridRef.current?.focus();
-            }
-          }}
-        />
+        <div className="filter-wrap">
+          <span className="filter-icon">
+            <Icon name="Search" size={13} />
+          </span>
+          <input
+            ref={filterRef}
+            className="tbx filter-input"
+            style={{ width: "calc(190 * var(--u))" }}
+            placeholder={t("过滤器，按回车执行")}
+            title={`${t("过滤器，按回车执行")} (Ctrl+Shift+F)`}
+            value={filterDraft}
+            onChange={(e) => {
+              setFilterDraft(e.target.value);
+              if (e.target.value === "") setFilterText("");
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                setFilterText(filterDraft);
+                gridRef.current?.focus();
+              }
+            }}
+          />
+        </div>
+        <span className="toolbar-sep" />
         <button
           type="button"
           className="icon-btn"
-          title="自动调整列宽"
-          onClick={() => setColWidths({})}
+          title={t("自动调整列宽")}
+          onClick={() => setColPrefs((prev) => ({ ...prev, widths: {} }))}
         >
           <Icon name="Expand" />
         </button>
-        <button type="button" className="icon-btn" title="一键测试真连接延迟" onClick={testAllVisible}>
+        <button
+          type="button"
+          className={`icon-btn ${colManagerAnchor ? "active" : ""}`}
+          title={t("列管理")}
+          onClick={(e) => {
+            const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+            setColManagerAnchor((prev) =>
+              prev ? null : { left: Math.max(8, r.right - 270), top: r.bottom + 2 },
+            );
+          }}
+        >
+          <Icon name="Menu" />
+        </button>
+        <button type="button" className="icon-btn" title={t("一键测试真连接延迟")} onClick={testAllVisible}>
           <Icon name="Bolt" />
         </button>
         <button
           type="button"
           className="icon-btn"
-          title="一键多线程 Tcping 测试延迟 (Ctrl+E)"
+          title={t("一键多线程 Tcping 测试延迟 (Ctrl+E)")}
           onClick={testAllVisibleTcping}
         >
           <Icon name="building_ping" />
@@ -829,14 +1118,14 @@ export function ProfilesView({
         <table className="grid" style={{ width: `calc(${totalWidth} * var(--u))` }}>
           <colgroup>
             <col style={{ width: `calc(${ROWNUM_WIDTH} * var(--u))` }} />
-            {COLUMNS.map((c, i) => (
-              <col key={c.key} style={{ width: `calc(${gridCols[i]} * var(--u))` }} />
+            {visibleColumns.map((c) => (
+              <col key={c.key} style={{ width: `calc(${columnWidth(c)} * var(--u))` }} />
             ))}
           </colgroup>
           <thead>
             <tr>
               <th className="corner" />
-              {COLUMNS.map((c) => {
+              {visibleColumns.map((c) => {
                 const active = sort?.key === c.key;
                 const filtered = (colFilters[c.key]?.size ?? 0) > 0;
                 return (
@@ -847,14 +1136,14 @@ export function ProfilesView({
                   >
                     <div className="th-inner">
                       <span className={`th-label ${active || filtered ? "active" : ""}`}>
-                        {c.label}
+                        {t(c.label)}
                         {active && <span className="sort-mark">{sort?.dir === "asc" ? "▲" : "▼"}</span>}
                       </span>
                       {c.filterable && (
                         <button
                           type="button"
                           className={`filter-btn ${filtered ? "active" : ""}`}
-                          title="筛选"
+                          title={t("筛选")}
                           onClick={(e) => {
                             e.stopPropagation();
                             const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
@@ -867,6 +1156,12 @@ export function ProfilesView({
                         </button>
                       )}
                     </div>
+                    <span
+                      className="col-resizer"
+                      title={t("拖动调整列宽")}
+                      onClick={(e) => e.stopPropagation()}
+                      onMouseDown={(e) => startColResize(e, c)}
+                    />
                   </th>
                 );
               })}
@@ -875,7 +1170,7 @@ export function ProfilesView({
           <tbody>
             {topSpacer > 0 && (
               <tr style={{ height: topSpacer }}>
-                <td colSpan={COLUMNS.length + 1} style={{ height: topSpacer, padding: 0, border: 0 }} />
+                <td colSpan={visibleColumns.length + 1} style={{ height: topSpacer, padding: 0, border: 0 }} />
               </tr>
             )}
             {renderedRows.map((row, i) => {
@@ -893,47 +1188,25 @@ export function ProfilesView({
                   onContextMenu={(e) => openRowMenu(e, row)}
                 >
                   <td className="rownum">{idx + 1}</td>
-                  <td title={row.configType}>{row.configType}</td>
-                  <td title={row.remarks}>
-                    <div className="remarks-cell">
-                      {row.active && <span className="tag">活动</span>}
-                      {!row.node.supported && (
-                        <span className="unsupported-dot" title={row.node.error ?? "当前核心不支持"}>
-                          ⚠
-                        </span>
-                      )}
-                      <span className="remarks-text">{row.remarks}</span>
-                    </div>
-                  </td>
-                  <td title={row.address}>{row.address}</td>
-                  <td>{row.port}</td>
-                  <td title={row.network}>{row.network}</td>
-                  <td>{row.streamSecurity}</td>
-                  <td title={row.subRemarks}>{row.subRemarks}</td>
-                  <td className="delay" style={{ color: delayColor(row) }}>
-                    {row.testing ? "…" : row.delayVal}
-                  </td>
-                  <td>{row.speedVal}</td>
-                  <td title={row.ipInfo}>{row.ipInfo}</td>
-                  <td className="num">{row.todayUp}</td>
-                  <td className="num">{row.todayDown}</td>
-                  <td className="num">{row.totalUp}</td>
-                  <td className="num">{row.totalDown}</td>
+                  {visibleColumns.map((c) => renderCell(c.key, row))}
                 </tr>
               );
             })}
             {bottomSpacer > 0 && (
               <tr style={{ height: bottomSpacer }}>
-                <td colSpan={COLUMNS.length + 1} style={{ height: bottomSpacer, padding: 0, border: 0 }} />
+                <td colSpan={visibleColumns.length + 1} style={{ height: bottomSpacer, padding: 0, border: 0 }} />
               </tr>
             )}
           </tbody>
         </table>
         {visibleRows.length === 0 && (
           <div className="empty-grid">
-            {snap.nodes.length === 0
-              ? "暂无配置项，可通过「配置项」菜单从剪贴板导入分享链接或添加节点"
-              : "没有匹配的配置项"}
+            <Icon name="Server" size={26} />
+            <div className="empty-title">
+              {snap.nodes.length === 0
+                ? t("暂无配置项，可通过「配置项」菜单从剪贴板导入分享链接或添加节点")
+                : t("没有匹配的配置项")}
+            </div>
           </div>
         )}
       </div>
@@ -944,11 +1217,23 @@ export function ProfilesView({
       {groupMenu && (
         <PopupMenu x={groupMenu.x} y={groupMenu.y} items={groupMenu.items} onClose={() => setGroupMenu(null)} />
       )}
+      {colManagerAnchor && (
+        <ColumnManager
+          anchor={colManagerAnchor}
+          order={colPrefs.order}
+          hidden={colPrefs.hidden}
+          onToggle={toggleColumn}
+          onReorder={reorderColumn}
+          onMoveBy={moveColumnBy}
+          onReset={resetColumns}
+          onClose={() => setColManagerAnchor(null)}
+        />
+      )}
       {colFilterPopup && (
         <ColumnFilterFlyout
           x={colFilterPopup.x}
           y={colFilterPopup.y}
-          label={COLUMNS.find((c) => c.key === colFilterPopup.key)?.label ?? ""}
+          label={t(COLUMNS.find((c) => c.key === colFilterPopup.key)?.label ?? "")}
           values={filterValues}
           selected={colFilters[colFilterPopup.key] ?? new Set()}
           onToggle={(v) => toggleColFilter(colFilterPopup.key, v)}
@@ -962,6 +1247,148 @@ export function ProfilesView({
           onClose={() => setColFilterPopup(null)}
         />
       )}
+    </div>
+  );
+}
+
+function ColumnManager({
+  anchor,
+  order,
+  hidden,
+  onToggle,
+  onReorder,
+  onMoveBy,
+  onReset,
+  onClose,
+}: {
+  anchor: { left: number; top: number };
+  order: string[];
+  hidden: string[];
+  onToggle: (key: string) => void;
+  onReorder: (fromKey: string, toKey: string) => void;
+  onMoveBy: (key: string, delta: number) => void;
+  onReset: () => void;
+  onClose: () => void;
+}) {
+  const { t } = useT();
+  const ref = useRef<HTMLDivElement>(null);
+  const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
+  const [dragKey, setDragKey] = useState<string | null>(null);
+  const [overKey, setOverKey] = useState<string | null>(null);
+
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const w = el.offsetWidth;
+    const h = el.offsetHeight;
+    let left = anchor.left;
+    let top = anchor.top;
+    if (left + w > window.innerWidth - 8) left = Math.max(8, window.innerWidth - 8 - w);
+    if (top + h > window.innerHeight - 8) top = Math.max(8, window.innerHeight - 8 - h);
+    setPos({ left, top });
+  }, [anchor]);
+
+  useEffect(() => {
+    const onDown = (e: MouseEvent) => {
+      if (ref.current && ref.current.contains(e.target as Node)) return;
+      onClose();
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("mousedown", onDown, true);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown, true);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [onClose]);
+
+  return (
+    <div
+      ref={ref}
+      className="col-manager"
+      style={{
+        left: pos?.left ?? anchor.left,
+        top: pos?.top ?? anchor.top,
+        visibility: pos ? "visible" : "hidden",
+      }}
+      onMouseDown={(e) => e.stopPropagation()}
+    >
+      <div className="cm-header">
+        <span className="cm-title">{t("列管理")}</span>
+        <span className="spacer" />
+        <button type="button" className="btn-link small" onClick={onReset}>
+          {t("恢复默认列")}
+        </button>
+      </div>
+      <div className="cm-hint">{t("拖拽调整顺序")}</div>
+      <div className="cm-list">
+        {order.map((key, idx) => {
+          const col = COLUMNS.find((c) => c.key === key);
+          if (!col) return null;
+          const shown = !hidden.includes(key);
+          return (
+            <div
+              key={key}
+              className={`cm-row ${shown ? "" : "off"} ${dragKey === key ? "dragging" : ""} ${
+                overKey === key && dragKey !== key ? "drag-over" : ""
+              }`}
+              draggable
+              onDragStart={(e) => {
+                setDragKey(key);
+                e.dataTransfer.effectAllowed = "move";
+                e.dataTransfer.setData("text/plain", key);
+              }}
+              onDragOver={(e) => {
+                e.preventDefault();
+                if (dragKey && dragKey !== key) setOverKey(key);
+              }}
+              onDragLeave={() => setOverKey((k) => (k === key ? null : k))}
+              onDrop={(e) => {
+                e.preventDefault();
+                const from = dragKey ?? e.dataTransfer.getData("text/plain");
+                if (from) onReorder(from, key);
+                setDragKey(null);
+                setOverKey(null);
+              }}
+              onDragEnd={() => {
+                setDragKey(null);
+                setOverKey(null);
+              }}
+            >
+              <span className="cm-handle" aria-hidden="true">
+                ⋮⋮
+              </span>
+              <input
+                type="checkbox"
+                checked={shown}
+                onChange={() => onToggle(key)}
+                aria-label={t(col.label)}
+              />
+              <span className="cm-label">{t(col.label)}</span>
+              <button
+                type="button"
+                className="cm-move"
+                disabled={idx === 0}
+                title={t("上移")}
+                onClick={() => onMoveBy(key, -1)}
+              >
+                <Icon name="ArrowUp" size={11} />
+              </button>
+              <button
+                type="button"
+                className="cm-move"
+                disabled={idx === order.length - 1}
+                title={t("下移")}
+                onClick={() => onMoveBy(key, 1)}
+              >
+                <Icon name="ArrowDown" size={11} />
+              </button>
+            </div>
+          );
+        })}
+      </div>
     </div>
   );
 }
@@ -985,6 +1412,7 @@ function ColumnFilterFlyout({
   onClear: () => void;
   onClose: () => void;
 }) {
+  const { t } = useT();
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
 
@@ -1030,19 +1458,15 @@ function ColumnFilterFlyout({
         </span>
         <span className="spacer" />
         <button type="button" className="btn-link small" onClick={onClear}>
-          清除
+          {t("清除")}
         </button>
       </div>
       <div className="cf-list">
         {values.map(([val, count]) => (
-          <label key={val || "(空)"} className="cf-row">
-            <input
-              type="checkbox"
-              checked={selected.has(val)}
-              onChange={() => onToggle(val)}
-            />
+          <label key={val || "(empty)"} className="cf-row">
+            <input type="checkbox" checked={selected.has(val)} onChange={() => onToggle(val)} />
             <span className="cf-text" title={val}>
-              {val || "(空)"}
+              {val || t("(空)")}
             </span>
             <span className="cf-count">({count})</span>
           </label>

@@ -2,6 +2,7 @@ import { useMemo } from "react";
 import { api, errorText, humanBytes, nodeSummary, Snapshot } from "./api";
 import { Combo, ComboOption, Switch } from "./ui";
 import { ROUTING_PRESET_BLACKLIST, ROUTING_PRESET_BYPASS } from "./presets";
+import { useT } from "./i18n";
 
 export function StatusBar({
   snap,
@@ -12,20 +13,21 @@ export function StatusBar({
   refresh: () => Promise<void>;
   toast: (kind: "ok" | "err" | "info", text: string) => void;
 }) {
+  const { t } = useT();
   const s = snap.settings;
   const isWindows = snap.platform === "windows";
   const canTun = ["windows", "android", "linux"].includes(snap.platform);
 
   const inboundLine = useMemo(() => {
     const ports = [s.listen_port, ...(s.http_port ? [s.http_port] : [])].join(",");
-    return `本地:[mixed:${ports}]`;
-  }, [s.listen_port, s.http_port]);
+    return t("本地:[mixed:{ports}]", { ports });
+  }, [s.listen_port, s.http_port, t]);
 
   const sysProxyOptions: ComboOption[] = [
-    { value: "clear", label: "清除系统代理" },
-    { value: "set", label: "自动配置系统代理" },
-    { value: "nothing", label: "不改变系统代理" },
-    ...(isWindows ? [{ value: "pac", label: "Pac 模式" }] : []),
+    { value: "clear", label: t("清除系统代理") },
+    { value: "set", label: t("自动配置系统代理") },
+    { value: "nothing", label: t("不改变系统代理") },
+    ...(isWindows ? [{ value: "pac", label: t("Pac 模式") }] : []),
   ];
 
   const routingOptions: ComboOption[] = snap.routing_items.map((r) => ({
@@ -34,16 +36,16 @@ export function StatusBar({
   }));
 
   const selectedNode = snap.nodes.find((n) => n.id === snap.selected_id) ?? null;
-  const runningDisplay = selectedNode ? nodeSummary(selectedNode) : "配置项无效，请检查或重新选择";
+  const runningDisplay = selectedNode ? nodeSummary(selectedNode) : t("配置项无效，请检查或重新选择");
 
   const latency = selectedNode ? snap.latency[selectedNode.id] : undefined;
   const testingSelected = selectedNode ? snap.testing.includes(selectedNode.id) : false;
   let runningInfo = "";
-  if (testingSelected) runningInfo = "测试中...";
+  if (testingSelected) runningInfo = t("测试中...");
   else if (latency && selectedNode) {
     runningInfo = latency.ok
-      ? `当前延迟: ${latency.ms ?? 0} ms，${selectedNode.server}`
-      : `测试失败: ${latency.error ?? ""}`;
+      ? t("当前延迟: {ms} ms，{server}", { ms: latency.ms ?? 0, server: selectedNode.server })
+      : t("测试失败: {err}", { err: latency.error ?? "" });
   }
 
   const changeSysProxy = async (mode: string) => {
@@ -78,7 +80,7 @@ export function StatusBar({
 
   const toggleTun = async (v: boolean) => {
     if (v && !canTun) {
-      toast("info", "当前平台不支持 TUN 模式");
+      toast("info", t("当前平台不支持 TUN"));
       return;
     }
     try {
@@ -106,18 +108,20 @@ export function StatusBar({
   return (
     <div className="statusbar">
       <div className="sb-group">
-        <div className="sb-line">{inboundLine}</div>
-        <div className="sb-line">局域网:none</div>
+        <div className="sb-line sb-primary">{inboundLine}</div>
+        <div className="sb-line sb-secondary">{t("局域网:none")}</div>
       </div>
+      <div className="sb-divider" />
       <div className="sb-inline">
-        <span className="label">启用 Tun</span>
+        <span className="label">{t("启用 Tun")}</span>
         <Switch
           checked={s.tun_enabled}
           onChange={(v) => void toggleTun(v)}
           disabled={!canTun}
-          title={canTun ? "启用 Tun" : "当前平台不支持 TUN"}
+          title={canTun ? t("启用 Tun") : t("当前平台不支持 TUN")}
         />
       </div>
+      <div className="sb-divider" />
       <div className="sb-inline">
         <Combo
           width={160}
@@ -125,29 +129,41 @@ export function StatusBar({
           options={sysProxyOptions}
           onChange={(v) => void changeSysProxy(v)}
           disabled={!isWindows}
-          title={isWindows ? "系统代理" : "系统代理（仅 Windows 自动配置）"}
+          title={isWindows ? t("系统代理") : t("系统代理（仅 Windows 自动配置）")}
         />
         <Combo
           width={160}
           value={s.routing_mode}
           options={routingOptions}
           onChange={(v) => void changeRouting(v)}
-          title="路由"
+          title={t("路由")}
         />
       </div>
+      <div className="sb-divider" />
       <div className="sb-group grow">
-        <div className="sb-line clickable" onClick={() => void testAvailability()} title={runningDisplay}>
-          {runningDisplay}
+        <div
+          className="sb-line sb-primary clickable"
+          onClick={() => void testAvailability()}
+          title={runningDisplay}
+        >
+          <span className={`sb-dot ${snap.connected ? "on" : ""}`} />
+          <span className="sb-ellipsis">{runningDisplay}</span>
         </div>
-        <div className="sb-line" title={runningInfo}>
+        <div className="sb-line sb-secondary" title={runningInfo}>
           {runningInfo}
         </div>
       </div>
       <div className="sb-speed">
-        <div className="sb-line" title={`今日上传 ${humanBytes(snap.traffic.today_up)} / 下载 ${humanBytes(snap.traffic.today_down)}`}>
+        <div
+          className="sb-line sb-primary"
+          title={t("今日上传 {up} / 下载 {down}", {
+            up: humanBytes(snap.traffic.today_up),
+            down: humanBytes(snap.traffic.today_down),
+          })}
+        >
           proxy : {humanBytes(snap.traffic.proxy_speed_up)}/s↑ | {humanBytes(snap.traffic.proxy_speed_down)}/s↓
         </div>
-        <div className="sb-line">
+        <div className="sb-line sb-secondary">
           direct : {humanBytes(snap.traffic.direct_speed_up)}/s↑ | {humanBytes(snap.traffic.direct_speed_down)}/s↓
         </div>
       </div>

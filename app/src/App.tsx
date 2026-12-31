@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, errorText, NodeInfo, Snapshot } from "./api";
-import { Icon, MenuItemDef, MenuList } from "./ui";
+import { Icon, MenuItemDef, MenuList, Switch } from "./ui";
 import { ProfilesView } from "./ProfilesView";
 import { MsgView } from "./MsgView";
 import { StatusBar } from "./StatusBar";
@@ -22,6 +22,9 @@ import {
   loadFontSize,
   saveFontSize,
 } from "./fontSize";
+import { LANGUAGES, useT, type Lang } from "./i18n";
+import { ACCENT_PRESETS, loadAccent, loadThemeMode, saveAccent, saveThemeMode } from "./theme";
+import { loadSystemNotify, notifySystem, saveSystemNotify } from "./notify";
 
 type DialogState =
   | { kind: "addServer"; protocol: string; editing?: NodeInfo }
@@ -84,7 +87,10 @@ function snapshotKey(s: Snapshot): string {
   ].join("|");
 }
 
+const UPDATE_NOTIFIED_KEY = "v2rayn.updateNotified";
+
 export default function App() {
+  const { lang, setLang, t } = useT();
   const [snap, setSnap] = useState<Snapshot | null>(null);
   const snapRef = useRef<Snapshot | null>(null);
   const snapKeyRef = useRef<string>("");
@@ -93,7 +99,9 @@ export default function App() {
   const [openMenu, setOpenMenu] = useState<{ id: string; x: number; y: number; items: MenuItemDef[] } | null>(null);
   const [themeMenu, setThemeMenu] = useState<{ x: number; y: number } | null>(null);
   const [dialog, setDialog] = useState<DialogState | null>(null);
-  const [themeMode, setThemeMode] = useState(() => localStorage.getItem("v2rayn.theme") ?? "system");
+  const [themeMode, setThemeMode] = useState(loadThemeMode);
+  const [accent, setAccent] = useState(loadAccent);
+  const [systemNotify, setSystemNotify] = useState(loadSystemNotify);
   const [fontSize, setFontSize] = useState(loadFontSize);
   const [split, setSplit] = useState(() => Number(localStorage.getItem("v2rayn.split") ?? "62") || 62);
   const [tabPage, setTabPage] = useState<"profiles" | "msg">("profiles");
@@ -101,14 +109,19 @@ export default function App() {
   const toastSeq = useRef(1);
   const splitRef = useRef<HTMLDivElement>(null);
   const dialogRef = useRef<DialogState | null>(null);
+  const updateCheckedRef = useRef(false);
   dialogRef.current = dialog;
+
+  const dismissToast = useCallback((id: number) => {
+    setToasts((prev) => prev.filter((x) => x.id !== id));
+  }, []);
 
   const toast = useCallback((kind: "ok" | "err" | "info", text: string) => {
     const id = toastSeq.current++;
     setToasts((prev) => [...prev.slice(-3), { id, kind, text }]);
     window.setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 4500);
+      setToasts((prev) => prev.filter((x) => x.id !== id));
+    }, 5000);
   }, []);
 
   const refresh = useCallback(async () => {
@@ -125,11 +138,11 @@ export default function App() {
         setSnap(merged);
       }
     } catch (err) {
-      toast("err", `无法连接后端: ${errorText(err)}`);
+      toast("err", t("无法连接后端: {err}", { err: errorText(err) }));
     } finally {
       pollRef.current = false;
     }
-  }, [toast]);
+  }, [toast, t]);
 
   useEffect(() => {
     void refresh();
@@ -142,13 +155,22 @@ export default function App() {
       document.documentElement.setAttribute("data-theme", resolveTheme(themeMode));
     };
     apply();
-    localStorage.setItem("v2rayn.theme", themeMode);
+    saveThemeMode(themeMode);
     const mq = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
     if (themeMode === "system" && mq) {
       mq.addEventListener?.("change", apply);
       return () => mq.removeEventListener?.("change", apply);
     }
   }, [themeMode]);
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-accent", accent);
+    saveAccent(accent);
+  }, [accent]);
+
+  useEffect(() => {
+    saveSystemNotify(systemNotify);
+  }, [systemNotify]);
 
   useEffect(() => {
     document.documentElement.style.setProperty("--font-size", `${fontSize}px`);
@@ -180,6 +202,61 @@ export default function App() {
     }
   }, [snap, refresh]);
 
+  const connected = snap?.connected ?? false;
+  const prevConnectedRef = useRef<boolean | null>(null);
+  useEffect(() => {
+    const s = snapRef.current;
+    if (!s) return;
+    const prev = prevConnectedRef.current;
+    prevConnectedRef.current = connected;
+    if (prev === null || prev === connected) return;
+    if (connected) {
+      const node = s?.nodes.find((n) => n.id === s.selected_id);
+      const name = node?.name ?? "";
+      toast("ok", t("已连接到 {name}", { name }));
+      notifySystem(t("连接成功"), t("已连接到 {name}", { name }));
+    } else {
+      toast("info", t("连接已断开"));
+      notifySystem(t("连接已断开"), t("连接已断开，请检查网络或节点"));
+    }
+  }, [connected, toast, t]);
+
+  const testingCount = snap?.testing.length ?? 0;
+  const prevTestingRef = useRef(0);
+  useEffect(() => {
+    const prev = prevTestingRef.current;
+    prevTestingRef.current = testingCount;
+    if (prev > 0 && testingCount === 0) {
+      const s = snapRef.current;
+      if (!s) return;
+      const results = Object.values(s.latency);
+      const ok = results.filter((r) => r.ok).length;
+      const fail = results.length - ok;
+      const body = t("测试完成：{ok} 成功，{fail} 失败", { ok, fail });
+      toast("info", `${t("延迟测试完成")} · ${body}`);
+      notifySystem(t("延迟测试完成"), body);
+    }
+  }, [testingCount, toast, t]);
+
+  useEffect(() => {
+    if (updateCheckedRef.current) return;
+    updateCheckedRef.current = true;
+    const timer = window.setTimeout(async () => {
+      try {
+        const info = await api.checkUpdate();
+        if (!info.has_update) return;
+        if (localStorage.getItem(UPDATE_NOTIFIED_KEY) === info.latest) return;
+        localStorage.setItem(UPDATE_NOTIFIED_KEY, info.latest);
+        const title = t("发现新版本 v{ver}", { ver: info.latest });
+        toast("info", title);
+        notifySystem(title, t("当前版本：") + `v${info.current}`);
+      } catch {
+        /* offline or check failed: stay silent */
+      }
+    }, 2500);
+    return () => window.clearTimeout(timer);
+  }, [toast, t]);
+
   const run = useCallback(
     async (fn: () => Promise<unknown>, okMsg?: string) => {
       try {
@@ -208,21 +285,53 @@ export default function App() {
     try {
       const text = await api.scanQrImage(null);
       const res = await api.importLinks(text, null);
-      toast(res.added > 0 ? "ok" : "info", `已识别二维码：${res.message}`);
+      toast(res.added > 0 ? "ok" : "info", t("已识别二维码：{msg}", { msg: res.message }));
     } catch (e) {
       toast("err", errorText(e));
     }
     await refresh();
-  }, [refresh, toast]);
+  }, [refresh, toast, t]);
+
+  const restartService = useCallback(async () => {
+    const s = snapRef.current;
+    if (!s) return;
+    if (s.selected_id) {
+      try {
+        await api.connect(s.selected_id);
+        await refresh();
+        toast("ok", t("已重启服务"));
+      } catch (e) {
+        toast("err", errorText(e));
+        await refresh();
+      }
+    } else {
+      await refresh();
+      toast("info", t("服务已重启"));
+    }
+  }, [refresh, toast, t]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const typing =
         !!target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable);
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v" && !typing && !dialogRef.current) {
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod && e.key.toLowerCase() === "v" && !typing && !dialogRef.current) {
         e.preventDefault();
         void importClipboard();
+      } else if (mod && e.key === "," && !typing) {
+        e.preventDefault();
+        setOpenMenu(null);
+        setThemeMenu(null);
+        setDialog({ kind: "optionSetting" });
+      } else if (mod && e.shiftKey && e.key.toLowerCase() === "r" && !typing && !dialogRef.current) {
+        e.preventDefault();
+        void restartService();
+      } else if (mod && e.key.toLowerCase() === "u" && !typing && !dialogRef.current) {
+        e.preventDefault();
+        setOpenMenu(null);
+        setThemeMenu(null);
+        setDialog({ kind: "checkUpdate" });
       } else if (e.key === "F5" && !typing) {
         e.preventDefault();
         void refresh();
@@ -233,7 +342,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [importClipboard, refresh]);
+  }, [importClipboard, refresh, restartService]);
 
   const startSplitDrag = (e: React.MouseEvent) => {
     e.preventDefault();
@@ -266,92 +375,151 @@ export default function App() {
     setOpenMenu({ id, x: r.left, y: r.bottom + 2, items });
   };
 
-  const buildMenus = (): { id: string; label: string; items?: MenuItemDef[]; onClick?: () => void }[] => {
+  const buildMenus = (): {
+    id: string;
+    label: string;
+    title?: string;
+    items?: MenuItemDef[];
+    onClick?: () => void;
+  }[] => {
     if (!snap) return [];
     const s = snap.settings;
     const isWindows = snap.platform === "windows";
     const hasSelectionSub = selectedSub !== "all";
     const configMenu: MenuItemDef[] = [
-      { key: "importClipboard", label: "从剪贴板导入分享链接", shortcut: "Ctrl+V", onClick: () => void importClipboard() },
+      {
+        key: "importClipboard",
+        label: t("从剪贴板导入分享链接"),
+        icon: "Download",
+        shortcut: "Ctrl+V",
+        onClick: () => void importClipboard(),
+      },
       ...(isWindows
         ? [
             {
               key: "scanScreen",
-              label: "扫描屏幕上的二维码",
+              label: t("扫描屏幕上的二维码"),
+              icon: "Search",
               shortcut: "Ctrl+S",
               disabled: true,
-              title: "当前版本不支持二维码扫描",
+              title: t("当前版本不支持二维码扫描"),
             } as MenuItemDef,
           ]
         : []),
-      { key: "scanImage", label: "扫描图片中的二维码", onClick: () => void scanQr() },
+      { key: "scanImage", label: t("扫描图片中的二维码"), icon: "Search", onClick: () => void scanQr() },
       { key: "sep1", separator: true },
       {
         key: "custom",
-        label: "添加自定义配置",
+        label: t("添加自定义配置"),
+        icon: "Plus",
         onClick: () => setDialog({ kind: "addServer", protocol: "vless" }),
       },
-      { key: "policyGroup", label: "添加策略组", disabled: true, title: "当前版本不支持策略组" },
-      { key: "chain", label: "添加链式代理", disabled: true, title: "请在 参数设置 → 高级设置 中配置前置链式代理" },
-      { key: "customOutbound", label: "添加自定义出站", disabled: true, title: "当前版本不支持" },
+      {
+        key: "policyGroup",
+        label: t("添加策略组"),
+        icon: "Layers",
+        disabled: true,
+        title: t("当前版本不支持策略组"),
+      },
+      {
+        key: "chain",
+        label: t("添加链式代理"),
+        icon: "Link",
+        disabled: true,
+        title: t("请在 参数设置 → 高级设置 中配置前置链式代理"),
+      },
+      { key: "customOutbound", label: t("添加自定义出站"), icon: "Link", disabled: true, title: t("当前版本不支持") },
       { key: "sep2", separator: true },
-      { key: "addVmess", label: "添加 [VMess]", disabled: true, title: "当前核心不支持 VMess" },
-      { key: "addVless", label: "添加 [VLESS]", onClick: () => setDialog({ kind: "addServer", protocol: "vless" }) },
-      { key: "addSS", label: "添加 [Shadowsocks]", onClick: () => setDialog({ kind: "addServer", protocol: "ss" }) },
-      { key: "addTrojan", label: "添加 [Trojan]", onClick: () => setDialog({ kind: "addServer", protocol: "trojan" }) },
-      { key: "addHy2", label: "添加 [Hysteria2]", disabled: true, title: "当前核心不支持 Hysteria2" },
-      { key: "addWG", label: "添加 [WireGuard]", disabled: true, title: "当前核心不支持 WireGuard" },
-      { key: "addMasque", label: "添加 [MASQUE]", disabled: true, title: "当前核心不支持 MASQUE" },
-      { key: "addSocks", label: "添加 [SOCKS]", disabled: true, title: "当前核心不支持 SOCKS 出站节点" },
-      { key: "addHttp", label: "添加 [HTTP]", disabled: true, title: "当前核心不支持 HTTP 出站节点" },
+      { key: "addVmess", label: t("添加 [VMess]"), disabled: true, title: t("当前核心不支持 VMess") },
+      {
+        key: "addVless",
+        label: t("添加 [VLESS]"),
+        onClick: () => setDialog({ kind: "addServer", protocol: "vless" }),
+      },
+      {
+        key: "addSS",
+        label: t("添加 [Shadowsocks]"),
+        onClick: () => setDialog({ kind: "addServer", protocol: "ss" }),
+      },
+      {
+        key: "addTrojan",
+        label: t("添加 [Trojan]"),
+        onClick: () => setDialog({ kind: "addServer", protocol: "trojan" }),
+      },
+      { key: "addHy2", label: t("添加 [Hysteria2]"), disabled: true, title: t("当前核心不支持 Hysteria2") },
+      { key: "addWG", label: t("添加 [WireGuard]"), disabled: true, title: t("当前核心不支持 WireGuard") },
+      { key: "addMasque", label: t("添加 [MASQUE]"), disabled: true, title: t("当前核心不支持 MASQUE") },
+      { key: "addSocks", label: t("添加 [SOCKS]"), disabled: true, title: t("当前核心不支持 SOCKS 出站节点") },
+      { key: "addHttp", label: t("添加 [HTTP]"), disabled: true, title: t("当前核心不支持 HTTP 出站节点") },
       { key: "sep3", separator: true },
-      { key: "addTuic", label: "添加 [TUIC]", disabled: true, title: "当前核心不支持 TUIC" },
-      { key: "addAnytls", label: "添加 [Anytls]", disabled: true, title: "当前核心不支持 AnyTLS" },
-      { key: "addNaive", label: "添加 [NaïveProxy]", disabled: true, title: "当前核心不支持 NaïveProxy" },
+      { key: "addTuic", label: t("添加 [TUIC]"), disabled: true, title: t("当前核心不支持 TUIC") },
+      { key: "addAnytls", label: t("添加 [Anytls]"), disabled: true, title: t("当前核心不支持 AnyTLS") },
+      { key: "addNaive", label: t("添加 [NaïveProxy]"), disabled: true, title: t("当前核心不支持 NaïveProxy") },
     ];
 
     const subMenu: MenuItemDef[] = [
-      { key: "subSetting", label: "订阅分组设置", onClick: () => setDialog({ kind: "subSetting" }) },
+      { key: "subSetting", label: t("订阅分组设置"), icon: "Setting", onClick: () => setDialog({ kind: "subSetting" }) },
       { key: "sep", separator: true },
       {
         key: "subUpdate",
-        label: "更新全部订阅 (不通过代理)",
+        label: t("更新全部订阅 (不通过代理)"),
+        icon: "Sync",
         onClick: async () => {
           try {
             const msg = await api.updateAllSubscriptions();
             toast("ok", msg);
+            notifySystem(t("订阅分组"), msg);
           } catch (e) {
             toast("err", errorText(e));
           }
           await refresh();
         },
       },
-      { key: "subUpdateProxy", label: "更新全部订阅 (通过代理)", disabled: true, title: "当前版本订阅更新始终直连" },
+      {
+        key: "subUpdateProxy",
+        label: t("更新全部订阅 (通过代理)"),
+        disabled: true,
+        title: t("当前版本订阅更新始终直连"),
+      },
       {
         key: "subGroupUpdate",
-        label: "更新当前订阅 (不通过代理)",
+        label: t("更新当前订阅 (不通过代理)"),
+        icon: "Refresh",
         disabled: !hasSelectionSub,
         onClick: async () => {
           if (!hasSelectionSub) return;
           try {
             await api.updateSubscription(selectedSub);
-            toast("ok", "当前订阅已更新");
+            toast("ok", t("当前订阅已更新"));
+            notifySystem(t("订阅分组"), t("当前订阅已更新"));
           } catch (e) {
             toast("err", errorText(e));
           }
           await refresh();
         },
       },
-      { key: "subGroupUpdateProxy", label: "更新当前订阅 (通过代理)", disabled: true, title: "当前版本订阅更新始终直连" },
+      {
+        key: "subGroupUpdateProxy",
+        label: t("更新当前订阅 (通过代理)"),
+        disabled: true,
+        title: t("当前版本订阅更新始终直连"),
+      },
       { key: "sep2", separator: true },
-      { key: "workflow", label: "订阅更新工作流", disabled: true, title: "当前版本不支持" },
+      { key: "workflow", label: t("订阅更新工作流"), disabled: true, title: t("当前版本不支持") },
     ];
 
     const settingMenu: MenuItemDef[] = [
-      { key: "option", label: "参数设置", onClick: () => setDialog({ kind: "optionSetting" }) },
+      {
+        key: "option",
+        label: t("参数设置"),
+        icon: "Setting",
+        shortcut: "Ctrl+,",
+        onClick: () => setDialog({ kind: "optionSetting" }),
+      },
       {
         key: "fontSize",
-        label: "字体大小",
+        label: t("字体大小"),
+        icon: "List",
         submenu: FONT_SIZES.map((n) => ({
           key: `fontSize-${n}`,
           label: `${n}（${FONT_SIZE_LABELS[n]}）`,
@@ -359,55 +527,81 @@ export default function App() {
           onClick: () => setFontSize(n),
         })),
       },
-      { key: "routing", label: "路由设置", onClick: () => setDialog({ kind: "routingSetting" }) },
-      { key: "dns", label: "DNS 设置", onClick: () => setDialog({ kind: "dnsSetting" }) },
-      { key: "template", label: "完整配置模板设置", disabled: true, title: "当前版本不支持" },
+      {
+        key: "language",
+        label: t("语言"),
+        icon: "Globe",
+        submenu: LANGUAGES.map((l) => ({
+          key: `lang-${l.value}`,
+          label: l.label,
+          checked: lang === l.value,
+          onClick: () => setLang(l.value),
+        })),
+      },
+      {
+        key: "routing",
+        label: t("路由设置"),
+        icon: "Layers",
+        onClick: () => setDialog({ kind: "routingSetting" }),
+      },
+      { key: "dns", label: t("DNS 设置"), icon: "Globe", onClick: () => setDialog({ kind: "dnsSetting" }) },
+      { key: "template", label: t("完整配置模板设置"), disabled: true, title: t("当前版本不支持") },
       ...(isWindows
         ? [
-            { key: "hotkey", label: "全局热键设置", disabled: true, title: "当前版本不支持" } as MenuItemDef,
+            { key: "hotkey", label: t("全局热键设置"), disabled: true, title: t("当前版本不支持") } as MenuItemDef,
           ]
         : []),
       { key: "sep1", separator: true },
       ...(isWindows
         ? [
-            { key: "admin", label: "以管理员身份重启", disabled: true, title: "当前版本不支持" } as MenuItemDef,
-            { key: "uwp", label: "解除 Win10 UWP 应用回环代理限制", disabled: true, title: "当前版本不支持" } as MenuItemDef,
+            { key: "admin", label: t("以管理员身份重启"), disabled: true, title: t("当前版本不支持") } as MenuItemDef,
+            {
+              key: "uwp",
+              label: t("解除 Win10 UWP 应用回环代理限制"),
+              disabled: true,
+              title: t("当前版本不支持"),
+            } as MenuItemDef,
           ]
         : []),
       {
         key: "clearStats",
-        label: "清除所有服务统计数据",
-        onClick: () => void run(() => api.clearLatency(), "已清除所有服务统计数据"),
+        label: t("清除所有服务统计数据"),
+        icon: "Clear",
+        onClick: () => void run(() => api.clearLatency(), t("已清除所有服务统计数据")),
       },
       { key: "sep2", separator: true },
       {
         key: "regional",
-        label: "区域预置设置",
+        label: t("区域预置设置"),
         disabled: true,
-        title: "当前版本不支持",
+        title: t("当前版本不支持"),
         submenu: [
-          { key: "rDefault", label: "默认区域", disabled: true },
-          { key: "rRussia", label: "俄罗斯", disabled: true },
-          { key: "rIran", label: "伊朗", disabled: true },
+          { key: "rDefault", label: t("默认区域"), disabled: true },
+          { key: "rRussia", label: t("俄罗斯"), disabled: true },
+          { key: "rIran", label: t("伊朗"), disabled: true },
         ],
       },
       {
         key: "backup",
-        label: "备份和还原",
+        label: t("备份和还原"),
+        icon: "Save",
         onClick: () =>
           setDialog({
             kind: "info",
-            title: "备份和还原",
-            text: "当前版本暂未实现备份和还原。\n配置文件位于应用数据目录的 store.json，可通过「设置 → 打开存储所在的位置」查看。",
+            title: t("备份和还原"),
+            text: t(
+              "当前版本暂未实现备份和还原。\n配置文件位于应用数据目录的 store.json，可通过「设置 → 打开存储所在的位置」查看。",
+            ),
           }),
       },
       {
         key: "openDir",
-        label: "打开存储所在的位置",
+        label: t("打开存储所在的位置"),
+        icon: "Folder",
         onClick: async () => {
           try {
             const path = await api.openDataDir();
-            toast("info", `已打开存储目录：${path}`);
+            toast("info", t("已打开存储目录：{path}", { path }));
           } catch (e) {
             toast("err", errorText(e));
           }
@@ -416,52 +610,65 @@ export default function App() {
     ];
 
     const helpMenu: MenuItemDef[] = [
-      { key: "checkUpdate", label: "检查更新", onClick: () => setDialog({ kind: "checkUpdate" }) },
+      {
+        key: "checkUpdate",
+        label: t("检查更新"),
+        icon: "Refresh",
+        shortcut: "Ctrl+U",
+        onClick: () => setDialog({ kind: "checkUpdate" }),
+      },
       { key: "sep", separator: true },
-      { key: "webV2rayn", label: "V2rayN", onClick: () => void api.openUrl("https://github.com/2dust/v2rayN").catch((e) => toast("err", errorText(e))) },
-      { key: "webRust", label: "V2rayN Rust", onClick: () => void api.openUrl("https://github.com/dzh996214/2rayn-rs").catch((e) => toast("err", errorText(e))) },
-      { key: "webXray", label: "Xray", onClick: () => void api.openUrl("https://github.com/XTLS/Xray-core").catch((e) => toast("err", errorText(e))) },
-      { key: "webSingbox", label: "Sing box", onClick: () => void api.openUrl("https://github.com/SagerNet/sing-box").catch((e) => toast("err", errorText(e))) },
-      { key: "webMihomo", label: "Mihomo", onClick: () => void api.openUrl("https://github.com/MetaCubeX/mihomo").catch((e) => toast("err", errorText(e))) },
+      {
+        key: "webV2rayn",
+        label: "V2rayN",
+        icon: "Link",
+        onClick: () => void api.openUrl("https://github.com/2dust/v2rayN").catch((e) => toast("err", errorText(e))),
+      },
+      {
+        key: "webRust",
+        label: "V2rayN Rust",
+        icon: "Link",
+        onClick: () => void api.openUrl("https://github.com/dzh996214/2rayn-rs").catch((e) => toast("err", errorText(e))),
+      },
+      {
+        key: "webXray",
+        label: "Xray",
+        icon: "Link",
+        onClick: () => void api.openUrl("https://github.com/XTLS/Xray-core").catch((e) => toast("err", errorText(e))),
+      },
+      {
+        key: "webSingbox",
+        label: "Sing box",
+        icon: "Link",
+        onClick: () => void api.openUrl("https://github.com/SagerNet/sing-box").catch((e) => toast("err", errorText(e))),
+      },
+      {
+        key: "webMihomo",
+        label: "Mihomo",
+        icon: "Link",
+        onClick: () => void api.openUrl("https://github.com/MetaCubeX/mihomo").catch((e) => toast("err", errorText(e))),
+      },
     ];
 
     return [
-      { id: "config", label: "配置项", items: configMenu },
-      { id: "sub", label: "订阅分组", items: subMenu },
-      { id: "setting", label: "设置", items: settingMenu },
-      { id: "help", label: "帮助", items: helpMenu },
-      {
-        id: "reload",
-        label: "重启服务",
-        onClick: async () => {
-          if (snap.selected_id) {
-            try {
-              await api.connect(snap.selected_id);
-              await refresh();
-              toast("ok", "已重启服务");
-            } catch (e) {
-              toast("err", errorText(e));
-              await refresh();
-            }
-          } else {
-            await refresh();
-            toast("info", "服务已重启");
-          }
-        },
-      },
+      { id: "config", label: t("配置项"), items: configMenu },
+      { id: "sub", label: t("订阅分组"), items: subMenu },
+      { id: "setting", label: t("设置"), items: settingMenu },
+      { id: "help", label: t("帮助"), items: helpMenu },
+      { id: "reload", label: t("重启服务"), title: "Ctrl+Shift+R", onClick: () => void restartService() },
       {
         id: "promotion",
-        label: "推广",
+        label: t("推广"),
         onClick: () => void api.openUrl("https://github.com/dzh996214/2rayn-rs").catch((e) => toast("err", errorText(e))),
       },
       {
         id: "exit",
-        label: "退出",
+        label: t("退出"),
         onClick: () =>
           setDialog({
             kind: "confirm",
-            title: "退出提示",
-            text: "确定要退出 v2rayN 吗？",
+            title: t("退出提示"),
+            text: t("确定要退出 v2rayN 吗？"),
             onYes: () => {
               setDialog(null);
               void api.exitApp();
@@ -474,12 +681,42 @@ export default function App() {
   const menus = buildMenus();
   const layout = snap?.settings.main_layout ?? "vertical";
   const themeOptions = [
-    { value: "system", label: "跟随系统" },
-    { value: "light", label: "浅色" },
-    { value: "dark", label: "深色" },
+    { value: "system", label: t("跟随系统") },
+    { value: "light", label: t("浅色") },
+    { value: "dark", label: t("深色") },
   ];
   const fontOptions = FONT_SIZE_OPTIONS;
 
+  const renderProfiles = (s: Snapshot) => (
+    <ProfilesView
+      snap={s}
+      refresh={refresh}
+      toast={toast}
+      selectedSub={selectedSub}
+      setSelectedSub={setSelectedSub}
+      onAddServer={(protocol) => setDialog({ kind: "addServer", protocol })}
+      onEditServer={(node) => setDialog({ kind: "addServer", protocol: node.protocol, editing: node })}
+      onEditSub={() => setDialog({ kind: "subSetting" })}
+      onAddSub={() => setDialog({ kind: "subSetting" })}
+      onDeleteSub={(subId) => {
+        const sub = s.subscriptions.find((x) => x.id === subId);
+        if (!sub) return;
+        setDialog({
+          kind: "confirm",
+          title: t("删除订阅分组"),
+          text: t("确定删除订阅分组「{name}」及其下所有节点？", { name: sub.remarks }),
+          onYes: () => {
+            setDialog(null);
+            void run(
+              () => api.removeSubscription(sub.id),
+              t("已删除订阅分组「{name}」", { name: sub.remarks }),
+            );
+          },
+        });
+      }}
+      onShare={(node) => setDialog({ kind: "qr", title: t("分享"), text: node.link })}
+    />
+  );
 
   return (
     <div className="app">
@@ -490,6 +727,7 @@ export default function App() {
               key={m.id}
               type="button"
               className={`menu-trigger ${openMenu?.id === m.id ? "open" : ""}`}
+              title={m.title}
               onClick={(e) => {
                 if (m.items) openTopMenu(e, m.id, m.items);
                 else {
@@ -506,13 +744,15 @@ export default function App() {
         <div className="theme-btn-wrap">
           <button
             type="button"
-            className="icon-btn"
-            title="主题设置"
+            className={`icon-btn ${themeMenu ? "active" : ""}`}
+            title={t("主题设置")}
             onClick={(e) => {
               e.stopPropagation();
               const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
               setOpenMenu(null);
-              setThemeMenu((prev) => (prev ? null : { x: Math.max(8, r.right - 260), y: r.bottom + 2 }));
+              setThemeMenu((prev) =>
+                prev ? null : { x: Math.max(8, r.right - 290), y: r.bottom + 2 },
+              );
             }}
           >
             <Icon name="More" style={{ transform: "rotate(90deg)" }} />
@@ -531,74 +771,22 @@ export default function App() {
                     className={`tab ${tabPage === "profiles" ? "active" : ""}`}
                     onClick={() => setTabPage("profiles")}
                   >
-                    配置项
+                    {t("配置项")}
                   </button>
                   <button
                     type="button"
                     className={`tab ${tabPage === "msg" ? "active" : ""}`}
                     onClick={() => setTabPage("msg")}
                   >
-                    信息
+                    {t("信息")}
                   </button>
                 </div>
-                {tabPage === "profiles" ? (
-                  <ProfilesView
-                    snap={snap}
-                    refresh={refresh}
-                    toast={toast}
-                    selectedSub={selectedSub}
-                    setSelectedSub={setSelectedSub}
-                    onAddServer={(protocol) => setDialog({ kind: "addServer", protocol })}
-                    onEditServer={(node) => setDialog({ kind: "addServer", protocol: node.protocol, editing: node })}
-                    onEditSub={() => setDialog({ kind: "subSetting" })}
-                    onAddSub={() => setDialog({ kind: "subSetting" })}
-                    onDeleteSub={(subId) => {
-                      const sub = snap.subscriptions.find((s) => s.id === subId);
-                      if (!sub) return;
-                      setDialog({
-                        kind: "confirm",
-                        title: "删除订阅分组",
-                        text: `确定删除订阅分组「${sub.remarks}」及其下所有节点？`,
-                        onYes: () => {
-                          setDialog(null);
-                          void run(() => api.removeSubscription(sub.id), `已删除订阅分组「${sub.remarks}」`);
-                        },
-                      });
-                    }}
-                    onShare={(node) => setDialog({ kind: "qr", title: "分享", text: node.link })}
-                  />
-                ) : (
-                  <MsgView snap={snap} refresh={refresh} toast={toast} />
-                )}
+                {tabPage === "profiles" ? renderProfiles(snap) : <MsgView snap={snap} refresh={refresh} toast={toast} />}
               </div>
             ) : (
               <>
                 <div className="pane" style={{ flexBasis: `${split}%`, flexGrow: 0 }}>
-                  <ProfilesView
-                    snap={snap}
-                    refresh={refresh}
-                    toast={toast}
-                    selectedSub={selectedSub}
-                    setSelectedSub={setSelectedSub}
-                    onAddServer={(protocol) => setDialog({ kind: "addServer", protocol })}
-                    onEditServer={(node) => setDialog({ kind: "addServer", protocol: node.protocol, editing: node })}
-                    onEditSub={() => setDialog({ kind: "subSetting" })}
-                    onAddSub={() => setDialog({ kind: "subSetting" })}
-                    onDeleteSub={(subId) => {
-                      const sub = snap.subscriptions.find((s) => s.id === subId);
-                      if (!sub) return;
-                      setDialog({
-                        kind: "confirm",
-                        title: "删除订阅分组",
-                        text: `确定删除订阅分组「${sub.remarks}」及其下所有节点？`,
-                        onYes: () => {
-                          setDialog(null);
-                          void run(() => api.removeSubscription(sub.id), `已删除订阅分组「${sub.remarks}」`);
-                        },
-                      });
-                    }}
-                    onShare={(node) => setDialog({ kind: "qr", title: "分享", text: node.link })}
-                  />
+                  {renderProfiles(snap)}
                 </div>
                 <div className="splitter" onMouseDown={startSplitDrag} />
                 <div className="pane" style={{ flexBasis: `${100 - split}%`, flexGrow: 0 }}>
@@ -610,8 +798,9 @@ export default function App() {
           <StatusBar snap={snap} refresh={refresh} toast={toast} />
         </>
       ) : (
-        <div className="empty-grid" style={{ flex: 1 }}>
-          正在加载…
+        <div className="empty-grid loading-state" style={{ flex: 1 }}>
+          <span className="spinner" aria-hidden="true" />
+          <span>{t("正在加载…")}</span>
         </div>
       )}
 
@@ -641,20 +830,20 @@ export default function App() {
             onMouseDown={() => setThemeMenu(null)}
           />
           <div
-            className="menu-pop"
+            className="menu-pop theme-panel"
             style={{
               position: "fixed",
               left: themeMenu.x,
               top: themeMenu.y,
               zIndex: 1500,
-              width: "calc(240 * var(--u))",
+              width: "calc(270 * var(--u))",
               padding: "calc(8 * var(--u))",
             }}
             onMouseDown={(e) => e.stopPropagation()}
           >
             <div className="form-row" style={{ marginBottom: "calc(6 * var(--u))" }}>
-              <div className="form-label" style={{ width: "calc(70 * var(--u))" }}>
-                主题
+              <div className="form-label" style={{ width: "calc(74 * var(--u))" }}>
+                {t("主题")}
               </div>
               <div className="form-control">
                 <div style={{ flex: 1 }}>
@@ -663,8 +852,31 @@ export default function App() {
               </div>
             </div>
             <div className="form-row" style={{ marginBottom: "calc(6 * var(--u))" }}>
-              <div className="form-label" style={{ width: "calc(70 * var(--u))" }}>
-                字体大小
+              <div className="form-label" style={{ width: "calc(74 * var(--u))" }}>
+                {t("主色")}
+              </div>
+              <div className="form-control">
+                <div className="accent-row" role="radiogroup" aria-label={t("主色")}>
+                  {ACCENT_PRESETS.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={accent === p.id}
+                      className={`accent-dot ${accent === p.id ? "active" : ""}`}
+                      style={{ background: p.color }}
+                      title={t(p.label)}
+                      onClick={() => setAccent(p.id)}
+                    >
+                      {accent === p.id && <Icon name="Tick" size={11} />}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+            <div className="form-row" style={{ marginBottom: "calc(6 * var(--u))" }}>
+              <div className="form-label" style={{ width: "calc(74 * var(--u))" }}>
+                {t("字体大小")}
               </div>
               <div className="form-control">
                 <div style={{ flex: 1 }}>
@@ -676,18 +888,26 @@ export default function App() {
                 </div>
               </div>
             </div>
-            <div className="form-row" style={{ marginBottom: 0 }}>
-              <div className="form-label" style={{ width: "calc(70 * var(--u))" }}>
-                语言
+            <div className="form-row" style={{ marginBottom: "calc(6 * var(--u))" }}>
+              <div className="form-label" style={{ width: "calc(74 * var(--u))" }}>
+                {t("语言")}
               </div>
               <div className="form-control">
                 <div style={{ flex: 1 }}>
                   <ThemeSelect
-                    value="zh-Hans"
-                    options={[{ value: "zh-Hans", label: "简体中文" }]}
-                    onChange={() => {}}
+                    value={lang}
+                    options={LANGUAGES}
+                    onChange={(v) => setLang(v as Lang)}
                   />
                 </div>
+              </div>
+            </div>
+            <div className="form-row" style={{ marginBottom: 0 }}>
+              <div className="form-label" style={{ width: "calc(74 * var(--u))" }}>
+                {t("系统通知")}
+              </div>
+              <div className="form-control">
+                <Switch checked={systemNotify} onChange={setSystemNotify} title={t("系统通知")} />
               </div>
             </div>
           </div>
@@ -712,7 +932,7 @@ export default function App() {
               onClose={() => setDialog(null)}
               refresh={refresh}
               toast={toast}
-              onQr={(text) => setDialog({ kind: "qr", title: "分享订阅", text })}
+              onQr={(text) => setDialog({ kind: "qr", title: t("分享订阅"), text })}
             />
           )}
           {dialog.kind === "routingSetting" && (
@@ -723,6 +943,8 @@ export default function App() {
               snap={snap}
               fontSize={fontSize}
               onFontSizeChange={setFontSize}
+              language={lang}
+              onLanguageChange={setLang}
               onClose={() => setDialog(null)}
               refresh={refresh}
               toast={toast}
@@ -750,10 +972,16 @@ export default function App() {
       )}
 
       <div className="toast-stack">
-        {toasts.map((t) => (
-          <div key={t.id} className={`toast ${t.kind}`}>
-            <Icon name={t.kind === "ok" ? "Tick" : t.kind === "err" ? "InfoCircle" : "InfoCircle"} size={16} />
-            <span>{t.text}</span>
+        {toasts.map((item) => (
+          <div
+            key={item.id}
+            className={`toast ${item.kind}`}
+            role="status"
+            title={t("关闭")}
+            onClick={() => dismissToast(item.id)}
+          >
+            <Icon name={item.kind === "ok" ? "Tick" : item.kind === "err" ? "InfoCircle" : "InfoCircle"} size={16} />
+            <span>{item.text}</span>
           </div>
         ))}
       </div>

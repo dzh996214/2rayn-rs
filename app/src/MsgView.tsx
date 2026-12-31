@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, copyText, errorText, LogEntry, Snapshot } from "./api";
 import { Icon, MenuItemDef, PopupMenu } from "./ui";
+import { useT } from "./i18n";
 
 const MAX_RENDERED_LOGS = 500;
 
@@ -16,6 +17,9 @@ function formatLog(e: LogEntry): string {
   return `${date} ${time} - ${level} ${e.message}`;
 }
 
+const LEVELS = ["all", "info", "warning", "error"] as const;
+type LevelFilter = (typeof LEVELS)[number];
+
 export function MsgView({
   snap,
   refresh,
@@ -25,7 +29,12 @@ export function MsgView({
   refresh: () => Promise<void>;
   toast: (kind: "ok" | "err" | "info", text: string) => void;
 }) {
+  const { t } = useT();
   const [filter, setFilter] = useState(() => localStorage.getItem("v2rayn.msg.filter") ?? "");
+  const [level, setLevel] = useState<LevelFilter>(() => {
+    const saved = localStorage.getItem("v2rayn.msg.level");
+    return LEVELS.includes(saved as LevelFilter) ? (saved as LevelFilter) : "all";
+  });
   const [autoRefresh, setAutoRefresh] = useState(
     () => localStorage.getItem("v2rayn.msg.autorefresh") !== "0",
   );
@@ -40,16 +49,19 @@ export function MsgView({
     localStorage.setItem("v2rayn.msg.filter", filter);
   }, [filter]);
   useEffect(() => {
+    localStorage.setItem("v2rayn.msg.level", level);
+  }, [level]);
+  useEffect(() => {
     localStorage.setItem("v2rayn.msg.autorefresh", autoRefresh ? "1" : "0");
   }, [autoRefresh]);
   useEffect(() => {
     localStorage.setItem("v2rayn.msg.autoscroll", autoScroll ? "1" : "0");
   }, [autoScroll]);
 
-  const lines = useMemo(
-    () => snap.logs.slice(-MAX_RENDERED_LOGS).map(formatLog),
-    [snap.logs],
-  );
+  const lines = useMemo(() => {
+    const entries = level === "all" ? snap.logs : snap.logs.filter((e) => (e.level || "info").toLowerCase() === level);
+    return entries.slice(-MAX_RENDERED_LOGS).map(formatLog);
+  }, [snap.logs, level]);
 
   const filteredText = useMemo(() => {
     const pattern = filter.trim();
@@ -66,6 +78,7 @@ export function MsgView({
   }, [lines, filter]);
 
   const shown = autoRefresh ? filteredText : frozenRef.current || filteredText;
+  const lineCount = shown ? shown.split("\n").length : 0;
 
   useEffect(() => {
     if (!autoRefresh) frozenRef.current = filteredText;
@@ -78,8 +91,8 @@ export function MsgView({
 
   const copyAll = useCallback(async () => {
     const ok = await copyText(shown);
-    toast(ok ? "ok" : "err", ok ? "已复制所有日志" : "复制到剪贴板失败");
-  }, [shown, toast]);
+    toast(ok ? "ok" : "err", ok ? t("已复制所有日志") : t("复制到剪贴板失败"));
+  }, [shown, toast, t]);
 
   const clearAll = useCallback(async () => {
     try {
@@ -100,7 +113,8 @@ export function MsgView({
       items: [
         {
           key: "selectAll",
-          label: "全选",
+          label: t("全选"),
+          icon: "List",
           shortcut: "Ctrl+A",
           onClick: () => {
             if (!textRef.current) return;
@@ -113,50 +127,83 @@ export function MsgView({
         },
         {
           key: "copy",
-          label: "复制",
+          label: t("复制"),
+          icon: "Copy",
           shortcut: "Ctrl+C",
           disabled: !selection,
           onClick: () => void copyText(selection),
         },
-        { key: "copyAll", label: "复制所有", onClick: () => void copyAll() },
-        { key: "clear", label: "清除所有", onClick: () => void clearAll() },
+        { key: "copyAll", label: t("复制所有"), icon: "Copy", onClick: () => void copyAll() },
+        { key: "sep", separator: true },
+        { key: "clear", label: t("清除所有"), icon: "Delete", danger: true, onClick: () => void clearAll() },
       ],
     });
+  };
+
+  const levelLabel: Record<LevelFilter, string> = {
+    all: t("全部"),
+    info: "INFO",
+    warning: t("警告"),
+    error: t("错误"),
   };
 
   return (
     <div className="msg">
       <div className="msg-toolbar">
-        <input
-          className="tbx"
-          style={{ width: "calc(170 * var(--u))" }}
-          placeholder="过滤器 (支持正则)"
-          title="过滤器 (支持正则)"
-          value={filter}
-          onChange={(e) => setFilter(e.target.value)}
-        />
-        <button type="button" className="icon-btn" title="复制所有" onClick={() => void copyAll()}>
+        <div className="msg-filter-wrap">
+          <span className="msg-filter-icon">
+            <Icon name="Search" size={13} />
+          </span>
+          <input
+            className="tbx msg-filter"
+            placeholder={t("过滤器 (支持正则)")}
+            title={t("过滤器 (支持正则)")}
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+          />
+        </div>
+        <div className="msg-levels" role="group" title={t("级别")}>
+          {LEVELS.map((lv) => (
+            <button
+              key={lv}
+              type="button"
+              className={`msg-level ${level === lv ? "active" : ""} lv-${lv}`}
+              onClick={() => setLevel(lv)}
+            >
+              {levelLabel[lv]}
+            </button>
+          ))}
+        </div>
+        <span className="msg-toolbar-sep" />
+        <button type="button" className="icon-btn" title={t("复制所有日志")} onClick={() => void copyAll()}>
           <Icon name="Copy" />
         </button>
-        <button type="button" className="icon-btn" title="清除所有" onClick={() => void clearAll()}>
+        <button type="button" className="icon-btn" title={t("清除日志")} onClick={() => void clearAll()}>
           <Icon name="Delete" />
         </button>
-        <span className="label">自动刷新</span>
-        <button
-          type="button"
-          role="switch"
-          aria-checked={autoRefresh}
-          className={`switch ${autoRefresh ? "on" : ""}`}
-          onClick={() => setAutoRefresh((v) => !v)}
-        />
-        <span className="label">自动滚动到末尾</span>
-        <button
-          type="button"
-          role="switch"
-          aria-checked={autoScroll}
-          className={`switch ${autoScroll ? "on" : ""}`}
-          onClick={() => setAutoScroll((v) => !v)}
-        />
+        <span className="msg-toolbar-sep" />
+        <label className="msg-toggle">
+          <button
+            type="button"
+            role="switch"
+            aria-checked={autoRefresh}
+            className={`switch ${autoRefresh ? "on" : ""}`}
+            onClick={() => setAutoRefresh((v) => !v)}
+          />
+          <span className="label">{t("自动刷新")}</span>
+        </label>
+        <label className="msg-toggle">
+          <button
+            type="button"
+            role="switch"
+            aria-checked={autoScroll}
+            className={`switch ${autoScroll ? "on" : ""}`}
+            onClick={() => setAutoScroll((v) => !v)}
+          />
+          <span className="label">{t("自动滚动到末尾")}</span>
+        </label>
+        <span className="spacer" />
+        <span className="msg-count">{t("{count} 行", { count: lineCount })}</span>
       </div>
       <div
         className="msg-text"
@@ -175,7 +222,12 @@ export function MsgView({
         }}
         tabIndex={0}
       >
-        {shown}
+        {shown || (
+          <div className="msg-empty">
+            <Icon name="List" size={18} />
+            <span>{t("暂无日志")}</span>
+          </div>
+        )}
       </div>
       {menu && <PopupMenu x={menu.x} y={menu.y} items={menu.items} onClose={() => setMenu(null)} />}
     </div>
