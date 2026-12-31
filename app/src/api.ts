@@ -18,6 +18,15 @@ export interface NodeInfo {
   supported: boolean;
   error: string | null;
   source: string | null;
+  preferred_ip: string | null;
+}
+
+export interface PreferredIpView {
+  key: string;
+  address: string;
+  port: number;
+  name: string;
+  chain: string | null;
 }
 
 export interface LogEntry {
@@ -35,6 +44,12 @@ export interface Settings {
   test_timeout_secs: number;
   system_proxy: boolean;
   minimize_to_tray: boolean;
+  chain_proxy: string;
+  trojan_fallback: string;
+  proxy_ips: string;
+  doh_servers: string;
+  use_doh: boolean;
+  preferred_ips: string;
 }
 
 export interface LatencyResult {
@@ -61,6 +76,7 @@ export interface Snapshot {
   latency: Record<string, LatencyResult>;
   testing: string[];
   system_proxy_active: boolean;
+  preferred_entries: PreferredIpView[];
 }
 
 export interface ImportResult {
@@ -86,6 +102,11 @@ export const api = {
   getAutostart: () => invoke<boolean>("get_autostart"),
   setAutostart: (enabled: boolean) => invoke<boolean>("set_autostart", { enabled }),
   clearLogs: () => invoke<void>("clear_logs"),
+  parsePreferredIps: (text: string) =>
+    invoke<PreferredIpView[]>("parse_preferred_ips", { text }),
+  setNodePreferredIp: (id: string, key: string | null) =>
+    invoke<Snapshot>("set_node_preferred_ip", { id, key }),
+  testDoh: (domain?: string) => invoke<string[]>("test_doh", { domain: domain ?? null }),
 };
 
 export function errorText(err: unknown): string {

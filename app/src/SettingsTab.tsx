@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { api, errorText, Notice, platformLabel, Settings, Snapshot } from "./api";
+import { api, errorText, Notice, platformLabel, PreferredIpView, Settings, Snapshot } from "./api";
 
 interface Props {
   snap: Snapshot | null;
@@ -46,6 +46,10 @@ export default function SettingsTab({
   const [form, setForm] = useState<Settings | null>(saved ?? null);
   const [saving, setSaving] = useState(false);
   const [autoBusy, setAutoBusy] = useState(false);
+  const [dohDomain, setDohDomain] = useState("cloudflare.com");
+  const [dohBusy, setDohBusy] = useState(false);
+  const [dohResult, setDohResult] = useState<string[] | null>(null);
+  const [preview, setPreview] = useState<PreferredIpView[] | null>(null);
 
   useEffect(() => {
     if (saved) setForm(saved);
@@ -108,6 +112,29 @@ export default function SettingsTab({
       setNotice({ kind: "err", text: errorText(err) });
     } finally {
       setSaving(false);
+    }
+  };
+
+  const doTestDoh = async () => {
+    setDohBusy(true);
+    setDohResult(null);
+    try {
+      const ips = await api.testDoh(dohDomain.trim() || undefined);
+      setDohResult(ips);
+      setNotice({ kind: "ok", text: `DoH 解析 ${dohDomain.trim() || "cloudflare.com"} → ${ips.join(", ")}` });
+    } catch (err) {
+      setNotice({ kind: "err", text: errorText(err) });
+    } finally {
+      setDohBusy(false);
+    }
+  };
+
+  const doPreviewPreferred = async () => {
+    try {
+      const entries = await api.parsePreferredIps(form.preferred_ips);
+      setPreview(entries);
+    } catch (err) {
+      setNotice({ kind: "err", text: errorText(err) });
     }
   };
 
@@ -219,6 +246,157 @@ export default function SettingsTab({
           <p className="hint">
             测速会经节点建立隧道并请求该地址，记录从发起连接到收到 HTTP 响应的耗时（毫秒）；仅支持{" "}
             <code className="mono">http://</code> 地址，并发 6 个节点。
+          </p>
+        </div>
+
+        <div className="card settings-card">
+          <div className="card-head">
+            <h2>出站链式（前置代理 / 回退）</h2>
+            <span className="muted">节点 → 回落链</span>
+          </div>
+          <div className="form-row">
+            <label htmlFor="set-chain">前置链式代理</label>
+            <input
+              id="set-chain"
+              className="text-input"
+              placeholder="socks5://user:pass@127.0.0.1:1080（留空不用）"
+              value={form.chain_proxy}
+              onChange={(e) => update("chain_proxy", e.target.value)}
+              spellCheck={false}
+            />
+          </div>
+          <p className="hint">
+            支持 <code className="mono">socks5://</code>、<code className="mono">http://</code>（HTTP CONNECT）、
+            <code className="mono">https://</code>（HTTPS CONNECT）三种前置代理；节点服务器的连接会经它转发（本地中继
+            127.0.0.1 临时端口），TLS SNI 与 Host 保持不变。节点的优选 IP 自带链式（<code className="mono">$socks5://…</code>
+            ）时优先使用该链式。
+          </p>
+          <div className="form-row">
+            <label htmlFor="set-trojan-fallback">Trojan 回落</label>
+            <input
+              id="set-trojan-fallback"
+              className="text-input"
+              placeholder="trojan://密码@host:443（留空不用）"
+              value={form.trojan_fallback}
+              onChange={(e) => update("trojan_fallback", e.target.value)}
+              spellCheck={false}
+            />
+          </div>
+          <div className="form-row">
+            <label htmlFor="set-proxy-ips">ProxyIP 回退</label>
+            <textarea
+              id="set-proxy-ips"
+              className="link-input small"
+              placeholder={"每行一个 host[:port]，例如：\nProxyIP.US.CMLiussss.net\n1.2.3.4:443"}
+              value={form.proxy_ips}
+              onChange={(e) => update("proxy_ips", e.target.value)}
+              spellCheck={false}
+            />
+          </div>
+          <p className="hint">
+            每个连接按顺序尝试：节点出站 → Trojan 回落（节点失败时直连原始 Trojan 服务器）→ ProxyIP 回退（直连目标失败时改连
+            ProxyIP 候选，可用下方 DoH 解析候选域名）。全部留空则只用节点出站。修改后在下次连接 / 测速时生效。
+          </p>
+        </div>
+
+        <div className="card settings-card">
+          <div className="card-head">
+            <h2>DoH 解析</h2>
+            <span className="muted">DNS over HTTPS</span>
+          </div>
+          <div className="form-row">
+            <label htmlFor="set-doh">DoH 服务器</label>
+            <textarea
+              id="set-doh"
+              className="link-input small"
+              placeholder={"每行一个 URL，留空使用核心默认：\nhttps://223.5.5.5/dns-query\nhttps://1.1.1.1/dns-query\nhttps://dns.alidns.com/resolve"}
+              value={form.doh_servers}
+              onChange={(e) => update("doh_servers", e.target.value)}
+              spellCheck={false}
+            />
+          </div>
+          <div className="form-row inline">
+            <div>
+              <div className="form-title">用 DoH 解析节点域名</div>
+              <div className="form-desc">
+                连接 / 测速前用 DoH 解析节点服务器域名并直连解析出的 IP（TLS SNI 与 Host 保持不变）；未配置前置代理时生效，解析失败自动改用系统
+                DNS。
+              </div>
+            </div>
+            <Toggle checked={form.use_doh} onChange={(v) => update("use_doh", v)} />
+          </div>
+          <div className="row">
+            <input
+              className="text-input"
+              placeholder="测试域名，例如 cloudflare.com"
+              value={dohDomain}
+              onChange={(e) => setDohDomain(e.target.value)}
+              spellCheck={false}
+            />
+            <button className="ghost-btn" onClick={() => void doTestDoh()} disabled={dohBusy}>
+              {dohBusy ? "解析中…" : "测试 DoH"}
+            </button>
+          </div>
+          {dohResult && (
+            <p className="hint ok-text">
+              解析结果：<code className="mono">{dohResult.join(", ")}</code>
+            </p>
+          )}
+          <p className="hint">
+            DoH 同时用于 ProxyIP 候选域名解析与 ECH 配置拉取；修改 DoH 服务器后需保存设置。
+          </p>
+        </div>
+
+        <div className="card settings-card">
+          <div className="card-head">
+            <h2>优选 IP 列表</h2>
+            <span className="muted">IP:port#备注$socks5://…</span>
+          </div>
+          <div className="form-row">
+            <label htmlFor="set-preferred">列表内容</label>
+            <textarea
+              id="set-preferred"
+              className="link-input"
+              placeholder={"每行一个条目：\n1.2.3.4:443#香港-01\n5.6.7.8:2053#日本-链式$socks5://user:pass@proxy.example.com:1080\n[2001:db8::1]:443#IPv6"}
+              value={form.preferred_ips}
+              onChange={(e) => {
+                update("preferred_ips", e.target.value);
+                setPreview(null);
+              }}
+              spellCheck={false}
+            />
+          </div>
+          <div className="row">
+            <button className="ghost-btn" onClick={() => void doPreviewPreferred()}>
+              解析预览
+            </button>
+            <span className="muted">
+              已保存 {snap.preferred_entries.length} 个条目；在节点详情里为节点选择要使用的优选 IP
+            </span>
+          </div>
+          {(preview ?? snap.preferred_entries).length > 0 && (
+            <div className="pref-list">
+              {(preview ?? snap.preferred_entries).map((entry) => (
+                <div key={entry.key} className="pref-row">
+                  <span className="pref-name">{entry.name}</span>
+                  <span className="mono pref-addr">
+                    {entry.address}:{entry.port}
+                  </span>
+                  {entry.chain ? (
+                    <span className="badge chain" title={entry.chain}>
+                      链式 {entry.chain}
+                    </span>
+                  ) : (
+                    <span className="badge ws">直连</span>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+          <p className="hint">
+            解析规则与 Worker 脚本一致：<code className="mono">IP:port#备注</code>，备注里可带{" "}
+            <code className="mono">$socks5://user:pass@host:port</code>（也支持 <code className="mono">http://</code> /{" "}
+            <code className="mono">https://</code>）链式代理，用于经该代理连接此优选 IP；TURN / SSTP 链式不在支持范围。修改后需保存设置。
           </p>
         </div>
 

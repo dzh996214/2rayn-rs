@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io::{self, Read, Write};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -13,13 +14,20 @@ use bytes::Bytes;
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use tauri::{Manager, State};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio::sync::{oneshot, Semaphore, Mutex as AsyncMutex};
 use url::Url;
-use v2rayn_core::outbound::Outbound;
+use v2rayn_core::dns::DohResolver;
+use v2rayn_core::outbound::proxy_ip::ChainProxy;
+use v2rayn_core::outbound::{
+    parse_preferred_ip_list, HttpConnectOutbound, Outbound, PreferredIpEntry, ProxyIpOutbound,
+    RawTrojanOutbound, Socks5Outbound, TrojanFallbackOutbound,
+};
 use v2rayn_core::proxy::{ProtocolConfig, ProxyConfig, TransportKind};
 use v2rayn_core::{
-    parse_share_link, parse_subscription_lenient, ProxyOutbound, Socks5Auth, Socks5Server,
-    SubscriptionFormat, TargetAddr,
+    parse_share_link, parse_subscription_lenient, Error as CoreError, ProxyOutbound, Socks5Auth,
+    Socks5Server, SubscriptionFormat, TargetAddr,
 };
 
 pub mod http_inbound;
@@ -83,6 +91,8 @@ pub struct Node {
     pub error: Option<String>,
     #[serde(default)]
     pub source: Option<String>,
+    #[serde(default)]
+    pub preferred_ip: Option<String>,
 }
 
 fn default_listen_port() -> u16 {
@@ -123,6 +133,18 @@ pub struct Settings {
     pub system_proxy: bool,
     #[serde(default)]
     pub minimize_to_tray: bool,
+    #[serde(default)]
+    pub chain_proxy: String,
+    #[serde(default)]
+    pub trojan_fallback: String,
+    #[serde(default)]
+    pub proxy_ips: String,
+    #[serde(default)]
+    pub doh_servers: String,
+    #[serde(default)]
+    pub use_doh: bool,
+    #[serde(default)]
+    pub preferred_ips: String,
 }
 
 impl Default for Settings {
@@ -136,6 +158,12 @@ impl Default for Settings {
             test_timeout_secs: default_test_timeout(),
             system_proxy: false,
             minimize_to_tray: false,
+            chain_proxy: String::new(),
+            trojan_fallback: String::new(),
+            proxy_ips: String::new(),
+            doh_servers: String::new(),
+            use_doh: false,
+            preferred_ips: String::new(),
         }
     }
 }
@@ -183,6 +211,16 @@ pub struct Snapshot {
     pub latency: HashMap<String, LatencyResult>,
     pub testing: Vec<String>,
     pub system_proxy_active: bool,
+    pub preferred_entries: Vec<PreferredIpView>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PreferredIpView {
+    pub key: String,
+    pub address: String,
+    pub port: u16,
+    pub name: String,
+    pub chain: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -284,6 +322,7 @@ struct ActiveConn {
     http_addr: Option<String>,
     node_id: String,
     node_name: String,
+    relay: Option<ChainRelay>,
 }
 
 pub struct AppState {
@@ -594,6 +633,7 @@ fn unsupported_node(
         supported: false,
         error: Some(error),
         source,
+        preferred_ip: None,
     }
 }
 
@@ -654,6 +694,7 @@ fn node_from_config(cfg: &ProxyConfig, link: String, name: String, source: Optio
         supported: true,
         error: None,
         source,
+        preferred_ip: None,
     }
 }
 
@@ -930,7 +971,519 @@ fn fetch_subscription(url: &str) -> Result<String, String> {
     Ok(body)
 }
 
-async fn measure_node(link: &str, test_url: &str, timeout: Duration) -> Result<u64, String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainSpec {
+    pub kind: String,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub host: String,
+    pub port: u16,
+}
+
+fn split_host_port(input: &str, default_port: u16) -> Result<(String, u16), String> {
+    let s = input.trim();
+    if s.is_empty() {
+        return Err("缺少主机名".to_string());
+    }
+    if let Some(rest) = s.strip_prefix('[') {
+        let (host, after) = rest
+            .split_once(']')
+            .ok_or_else(|| "IPv6 地址缺少 ]".to_string())?;
+        let port = match after.strip_prefix(':') {
+            Some(p) if !p.is_empty() => p.parse::<u16>().map_err(|_| "端口无效".to_string())?,
+            _ => default_port,
+        };
+        if host.is_empty() || port == 0 {
+            return Err("主机或端口无效".to_string());
+        }
+        return Ok((host.to_string(), port));
+    }
+    match s.rsplit_once(':') {
+        Some((host, p))
+            if !host.is_empty()
+                && !host.contains(':')
+                && !p.is_empty()
+                && p.chars().all(|c| c.is_ascii_digit()) =>
+        {
+            let port: u16 = p.parse().map_err(|_| "端口无效".to_string())?;
+            if port == 0 {
+                return Err("端口需为 1-65535".to_string());
+            }
+            Ok((host.to_string(), port))
+        }
+        Some(_) => Err(format!("无法解析主机端口: {s}")),
+        None => Ok((s.to_string(), default_port)),
+    }
+}
+
+/// Parses a front chain proxy URL: `socks5://[user:pass@]host:port`, `http://...`, `https://...`.
+fn parse_chain_spec(input: &str) -> Result<ChainSpec, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("链式代理地址为空".to_string());
+    }
+    let (scheme, rest) = trimmed
+        .split_once("://")
+        .ok_or_else(|| "链式代理需形如 socks5://[user:pass@]host:port".to_string())?;
+    let kind = scheme.to_ascii_lowercase();
+    let default_port = match kind.as_str() {
+        "socks5" => 1080,
+        "http" => 80,
+        "https" => 443,
+        other => {
+            return Err(format!(
+                "链式代理仅支持 socks5:// / http:// / https://（收到 {other}://）"
+            ))
+        }
+    };
+    let rest = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let (auth, hostport) = match rest.rsplit_once('@') {
+        Some((auth, hostport)) => (Some(auth), hostport),
+        None => (None, rest),
+    };
+    let (host, port) = split_host_port(hostport, default_port)?;
+    let (username, password) = match auth {
+        Some(auth) => match auth.split_once(':') {
+            Some((u, p)) => (Some(percent_decode(u)), Some(percent_decode(p))),
+            None => (Some(percent_decode(auth)), None),
+        },
+        None => (None, None),
+    };
+    Ok(ChainSpec {
+        kind,
+        username,
+        password,
+        host,
+        port,
+    })
+}
+
+fn parse_trojan_fallback(input: &str) -> Result<(String, u16, String), String> {
+    let trimmed = input.trim();
+    let rest = trimmed
+        .strip_prefix("trojan://")
+        .ok_or_else(|| "Trojan 回落需形如 trojan://密码@host:port".to_string())?;
+    let rest = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let (password, hostport) = rest
+        .rsplit_once('@')
+        .ok_or_else(|| "Trojan 回落需形如 trojan://密码@host:port".to_string())?;
+    if password.is_empty() {
+        return Err("Trojan 回落密码为空".to_string());
+    }
+    let (host, port) = split_host_port(hostport, 443)?;
+    Ok((host, port, percent_decode(password)))
+}
+
+fn parse_proxy_ip_list(input: &str) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw_line in input.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() || line.starts_with("//") {
+            continue;
+        }
+        for raw in line.split(|c: char| c.is_whitespace() || c == ',') {
+            let token = raw.trim();
+            if token.is_empty() {
+                continue;
+            }
+            let (host, port) = split_host_port(token, 443)?;
+            let formatted = if host.contains(':') {
+                format!("[{host}]:{port}")
+            } else {
+                format!("{host}:{port}")
+            };
+            if !out.contains(&formatted) {
+                out.push(formatted);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn parse_doh_servers(input: &str) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in input.split(|c: char| c.is_whitespace() || c == ',') {
+        let token = raw.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let url = Url::parse(token).map_err(|e| format!("DoH 地址无效 {token}: {e}"))?;
+        if url.scheme() != "https" && url.scheme() != "http" {
+            return Err(format!("DoH 地址需以 https:// 或 http:// 开头: {token}"));
+        }
+        if url.host_str().is_none() {
+            return Err(format!("DoH 地址缺少主机名: {token}"));
+        }
+        if !out.contains(&token.to_string()) {
+            out.push(token.to_string());
+        }
+    }
+    Ok(out)
+}
+
+fn entry_key(entry: &PreferredIpEntry) -> String {
+    format!("{}:{}", entry.address, entry.port)
+}
+
+fn chain_view(chain: &ChainProxy) -> String {
+    let auth = match (&chain.username, &chain.password) {
+        (Some(u), Some(_)) => format!("{u}:***@"),
+        (Some(u), None) => format!("{u}@"),
+        _ => String::new(),
+    };
+    let host = if chain.hostname.contains(':') {
+        format!("[{}]", chain.hostname)
+    } else {
+        chain.hostname.clone()
+    };
+    format!("{}://{auth}{host}:{}", chain.kind, chain.port)
+}
+
+fn preferred_views(text: &str) -> Vec<PreferredIpView> {
+    parse_preferred_ip_list(text)
+        .into_iter()
+        .map(|entry| PreferredIpView {
+            key: entry_key(&entry),
+            address: entry.address.clone(),
+            port: entry.port,
+            name: entry.name.clone(),
+            chain: entry.chain.as_ref().map(chain_view),
+        })
+        .collect()
+}
+
+fn chain_spec_from_proxy(chain: &ChainProxy) -> ChainSpec {
+    ChainSpec {
+        kind: chain.kind.clone(),
+        username: chain.username.clone(),
+        password: chain.password.clone(),
+        host: chain.hostname.clone(),
+        port: chain.port,
+    }
+}
+
+fn build_chain_outbound(spec: &ChainSpec) -> Result<Arc<dyn Outbound>, String> {
+    match spec.kind.as_str() {
+        "socks5" => {
+            let mut outbound = Socks5Outbound::new(spec.host.clone(), spec.port);
+            if let Some(user) = &spec.username {
+                outbound =
+                    outbound.with_auth(user.clone(), spec.password.clone().unwrap_or_default());
+            }
+            Ok(Arc::new(outbound))
+        }
+        "http" | "https" => {
+            let tls = spec.kind == "https";
+            let mut outbound = HttpConnectOutbound::new(spec.host.clone(), spec.port, tls);
+            if tls {
+                outbound.sni = Some(spec.host.clone());
+            }
+            if let Some(user) = &spec.username {
+                outbound =
+                    outbound.with_auth(user.clone(), spec.password.clone().unwrap_or_default());
+            }
+            Ok(Arc::new(outbound))
+        }
+        other => Err(format!("不支持的链式代理协议: {other}")),
+    }
+}
+
+struct ChainRelay {
+    addr: std::net::SocketAddr,
+    shutdown: Option<oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+/// Starts a local TCP relay that forwards each accepted connection to `target_host:target_port`
+/// through `chain` (SOCKS5 / HTTP(S) CONNECT). The node outbound is then pointed at the relay
+/// while keeping its original TLS SNI and Host/authority.
+async fn start_chain_relay(
+    chain: Arc<dyn Outbound>,
+    target_host: String,
+    target_port: u16,
+) -> Result<ChainRelay, String> {
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .map_err(|e| format!("启动链式中继失败: {e}"))?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let (tx, mut rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut rx => break,
+                accepted = listener.accept() => {
+                    let Ok((mut tcp, _)) = accepted else { continue };
+                    let chain = chain.clone();
+                    let host = target_host.clone();
+                    tokio::spawn(async move {
+                        let target = TargetAddr::from_host_port(&host, target_port);
+                        let transport = match chain.connect_tcp(&target).await {
+                            Ok(t) => t,
+                            Err(e) => {
+                                tracing::warn!("链式代理连接 {host}:{target_port} 失败: {e}");
+                                return;
+                            }
+                        };
+                        let (mut reader, mut writer) = transport.split();
+                        let (mut tcp_r, mut tcp_w) = tcp.split();
+                        let up = async {
+                            let mut buf = vec![0u8; 16 * 1024];
+                            loop {
+                                match tcp_r.read(&mut buf).await {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => {
+                                        if writer.send(Bytes::copy_from_slice(&buf[..n])).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            let _ = writer.close().await;
+                        };
+                        let down = async {
+                            loop {
+                                match reader.recv().await {
+                                    Ok(Some(chunk)) => {
+                                        if tcp_w.write_all(&chunk).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Ok(None) | Err(_) => break,
+                                }
+                            }
+                            let _ = tcp_w.shutdown().await;
+                        };
+                        tokio::join!(up, down);
+                    });
+                }
+            }
+        }
+    });
+    Ok(ChainRelay {
+        addr,
+        shutdown: Some(tx),
+        task,
+    })
+}
+
+struct FallbackOutbound {
+    primary: Arc<dyn Outbound>,
+    fallbacks: Vec<Arc<dyn Outbound>>,
+}
+
+#[async_trait::async_trait]
+impl Outbound for FallbackOutbound {
+    async fn connect_tcp(
+        &self,
+        target: &TargetAddr,
+    ) -> v2rayn_core::Result<v2rayn_core::transport::BoxedTransport> {
+        let mut errors: Vec<String> = Vec::new();
+        match self.primary.connect_tcp(target).await {
+            Ok(transport) => return Ok(transport),
+            Err(e) => errors.push(e.to_string()),
+        }
+        for fallback in &self.fallbacks {
+            match fallback.connect_tcp(target).await {
+                Ok(transport) => return Ok(transport),
+                Err(e) => errors.push(e.to_string()),
+            }
+        }
+        Err(CoreError::Protocol(format!(
+            "所有出站均失败: {}",
+            errors.join("; ")
+        )))
+    }
+
+    async fn dns_query(&self, server: &TargetAddr, query: &[u8]) -> v2rayn_core::Result<Bytes> {
+        let mut errors: Vec<String> = Vec::new();
+        match self.primary.dns_query(server, query).await {
+            Ok(bytes) => return Ok(bytes),
+            Err(e) => errors.push(e.to_string()),
+        }
+        for fallback in &self.fallbacks {
+            match fallback.dns_query(server, query).await {
+                Ok(bytes) => return Ok(bytes),
+                Err(e) => errors.push(e.to_string()),
+            }
+        }
+        Err(CoreError::Protocol(format!(
+            "所有出站均失败: {}",
+            errors.join("; ")
+        )))
+    }
+}
+
+struct PreparedOutbound {
+    outbound: Arc<dyn Outbound>,
+    relay: Option<ChainRelay>,
+}
+
+fn is_ip_host(host: &str) -> bool {
+    host.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>().is_ok()
+}
+
+/// Applies a preferred-IP entry to the node config, keeping the original authority/SNI so the
+/// Worker still sees the same Host header / TLS SNI while connecting to the preferred edge IP.
+fn apply_preferred_ip(
+    config: &mut ProxyConfig,
+    node: &Node,
+    settings: &Settings,
+) -> Result<Option<ChainSpec>, String> {
+    let Some(key) = node.preferred_ip.as_deref() else {
+        return Ok(None);
+    };
+    let entries = parse_preferred_ip_list(&settings.preferred_ips);
+    let Some(entry) = entries.iter().find(|e| entry_key(e) == key) else {
+        return Err(format!(
+            "优选 IP「{key}」不在当前优选列表中，请在设置里保存优选 IP 列表或重新选择"
+        ));
+    };
+    let authority = config.host_header();
+    let sni = config.sni.clone().unwrap_or_else(|| config.server.clone());
+    config.server = entry.address.clone();
+    config.port = entry.port;
+    if config.ws_host.is_none() {
+        config.ws_host = Some(authority);
+    }
+    if config.tls && config.sni.is_none() {
+        config.sni = Some(sni);
+    }
+    match &entry.chain {
+        Some(chain) => {
+            let spec = chain_spec_from_proxy(chain);
+            if !matches!(spec.kind.as_str(), "socks5" | "http" | "https") {
+                return Err(format!(
+                    "优选 IP「{}」的链式代理协议 {} 暂不支持（仅 socks5 / http / https）",
+                    entry.name, spec.kind
+                ));
+            }
+            Ok(Some(spec))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Points the node config at the local chain relay, preserving the original authority and SNI.
+fn point_config_at_relay(config: &mut ProxyConfig, relay_port: u16) {
+    let authority = config.host_header();
+    let sni = config.sni.clone().unwrap_or_else(|| config.server.clone());
+    config.server = "127.0.0.1".to_string();
+    config.port = relay_port;
+    config.ws_host = Some(authority);
+    if config.tls {
+        config.sni = Some(sni);
+    }
+}
+
+/// Builds the full outbound for a node: preferred IP override → front chain relay (or DoH
+/// resolution) → ProxyOutbound → Trojan fallback → ProxyIP fallback.
+async fn prepare_node_outbound(
+    node: &Node,
+    settings: &Settings,
+) -> Result<PreparedOutbound, String> {
+    if !node.supported {
+        return Err(node
+            .error
+            .clone()
+            .unwrap_or_else(|| "该节点当前无法连接".to_string()));
+    }
+    let mut config = parse_share_link(&node.link).map_err(|e| format!("节点配置无效: {e}"))?;
+    let mut chain = apply_preferred_ip(&mut config, node, settings)?;
+    if node.preferred_ip.is_some() {
+        tracing::info!(
+            "节点「{}」使用优选 IP → {}:{}",
+            node.name,
+            config.server,
+            config.port
+        );
+    }
+    let mut relay: Option<ChainRelay> = None;
+    if chain.is_none() && !settings.chain_proxy.trim().is_empty() {
+        chain = Some(parse_chain_spec(&settings.chain_proxy)?);
+    }
+    if let Some(spec) = chain {
+        let chain_outbound = build_chain_outbound(&spec)?;
+        let target_host = config.server.clone();
+        let target_port = config.port;
+        let chain_relay =
+            start_chain_relay(chain_outbound, target_host.clone(), target_port).await?;
+        point_config_at_relay(&mut config, chain_relay.addr.port());
+        tracing::info!(
+            "出站链式：经 {}://{}:{} 连接节点服务器 {}:{}（本地中继 127.0.0.1:{}）",
+            spec.kind,
+            spec.host,
+            spec.port,
+            target_host,
+            target_port,
+            chain_relay.addr.port()
+        );
+        relay = Some(chain_relay);
+    } else if settings.use_doh && !is_ip_host(&config.server) {
+        let host = config.server.clone();
+        let doh = parse_doh_servers(&settings.doh_servers).unwrap_or_default();
+        let resolver = DohResolver::new(doh);
+        let resolved = tokio::time::timeout(Duration::from_secs(8), resolver.resolve(&host)).await;
+        match resolved {
+            Ok(Ok(addrs)) if !addrs.is_empty() => {
+                let first = addrs[0];
+                let authority = config.host_header();
+                let sni = config.sni.clone().unwrap_or_else(|| host.clone());
+                config.server = first.to_string();
+                if config.ws_host.is_none() {
+                    config.ws_host = Some(authority);
+                }
+                if config.tls && config.sni.is_none() {
+                    config.sni = Some(sni);
+                }
+                tracing::info!("DoH 解析 {host} → {first}（共 {} 个地址）", addrs.len());
+            }
+            Ok(Ok(_)) => tracing::warn!("DoH 未解析到 {host} 的地址，改用系统 DNS"),
+            Ok(Err(e)) => tracing::warn!("DoH 解析 {host} 失败: {e}，改用系统 DNS"),
+            Err(_) => tracing::warn!("DoH 解析 {host} 超时，改用系统 DNS"),
+        }
+    }
+    let mut outbound = ProxyOutbound::new(config).map_err(|e| format!("构建出站失败: {e}"))?;
+    if outbound.config().ech.is_some() {
+        match outbound.prepare_ech().await {
+            Ok(Some(list)) => tracing::info!("已解析 ECH 配置（{} 字节）", list.len()),
+            Ok(None) => {}
+            Err(e) => return Err(format!("解析 ECH 配置失败: {e}")),
+        }
+    }
+    let mut primary: Arc<dyn Outbound> = Arc::new(outbound);
+    if !settings.trojan_fallback.trim().is_empty() {
+        let (host, port, password) = parse_trojan_fallback(&settings.trojan_fallback)?;
+        let raw = RawTrojanOutbound::new(TargetAddr::from_host_port(&host, port), password);
+        tracing::info!("已启用 Trojan 回落: {host}:{port}");
+        primary = Arc::new(TrojanFallbackOutbound::new(primary, raw));
+    }
+    if !settings.proxy_ips.trim().is_empty() {
+        let ips = parse_proxy_ip_list(&settings.proxy_ips)?;
+        if !ips.is_empty() {
+            let mut fallback = ProxyIpOutbound::new(ips.clone());
+            let doh = parse_doh_servers(&settings.doh_servers).unwrap_or_default();
+            if !doh.is_empty() {
+                fallback = fallback.with_resolver(Arc::new(DohResolver::new(doh)));
+            }
+            tracing::info!("已启用 ProxyIP 回退: {}", ips.join(", "));
+            primary = Arc::new(FallbackOutbound {
+                primary,
+                fallbacks: vec![Arc::new(fallback)],
+            });
+        }
+    }
+    Ok(PreparedOutbound {
+        outbound: primary,
+        relay,
+    })
+}
+
+async fn measure_node(
+    node: &Node,
+    settings: &Settings,
+    timeout: Duration,
+) -> Result<u64, String> {
+    let test_url = settings.test_url.as_str();
     let url = Url::parse(test_url).map_err(|e| format!("测速地址无效: {e}"))?;
     if url.scheme() != "http" {
         return Err("测速地址仅支持 http://".to_string());
@@ -948,14 +1501,8 @@ async fn measure_node(link: &str, test_url: &str, timeout: Duration) -> Result<u
         path.push('?');
         path.push_str(query);
     }
-    let config = parse_share_link(link).map_err(|e| format!("节点配置无效: {e}"))?;
-    let mut outbound = ProxyOutbound::new(config).map_err(|e| format!("构建出站失败: {e}"))?;
-    if outbound.config().ech.is_some() {
-        outbound
-            .prepare_ech()
-            .await
-            .map_err(|e| format!("解析 ECH 配置失败: {e}"))?;
-    }
+    let prepared = prepare_node_outbound(node, settings).await?;
+    let outbound = &prepared.outbound;
     let target = TargetAddr::from_host_port(&host, port);
     let started = Instant::now();
     let work = async {
@@ -1019,6 +1566,7 @@ async fn build_snapshot(state: &AppState) -> Snapshot {
         .cloned()
         .collect();
     testing.sort();
+    let preferred_entries = preferred_views(&settings.preferred_ips);
     Snapshot {
         nodes,
         selected_id,
@@ -1035,6 +1583,7 @@ async fn build_snapshot(state: &AppState) -> Snapshot {
         latency,
         testing,
         system_proxy_active: state.system_proxy_active.load(Ordering::SeqCst),
+        preferred_entries,
     }
 }
 
@@ -1061,6 +1610,12 @@ async fn stop_conn(state: &AppState) {
                 http_task.abort();
             }
         }
+        if let Some(mut relay) = active.relay.take() {
+            if let Some(tx) = relay.shutdown.take() {
+                let _ = tx.send(());
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(1), &mut relay.task).await;
+        }
     }
     drop(guard);
     clear_system_proxy(state);
@@ -1072,7 +1627,7 @@ async fn do_connect(
     port: Option<u16>,
 ) -> Result<Snapshot, String> {
     stop_conn(state).await;
-    let (node, listen_port, http_port, socks_auth, use_system_proxy) = {
+    let (node, listen_port, http_port, socks_auth, settings) = {
         let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         let target_id = id.or_else(|| store.selected_id.clone());
         let node = target_id
@@ -1091,8 +1646,10 @@ async fn do_connect(
         } else {
             Some(Socks5Auth { username, password })
         };
-        (node, listen_port, http_port, socks_auth, store.settings.system_proxy)
+        let settings = store.settings.clone();
+        (node, listen_port, http_port, socks_auth, settings)
     };
+    let use_system_proxy = settings.system_proxy;
     if !node.supported {
         let message = node
             .error
@@ -1101,30 +1658,13 @@ async fn do_connect(
         tracing::error!("连接失败: {message}");
         return Err(message);
     }
-    let config = parse_share_link(&node.link).map_err(|e| {
-        let message = format!("节点配置无效: {e}");
-        tracing::error!("{message}");
-        message
+    let prepared = prepare_node_outbound(&node, &settings).await.map_err(|e| {
+        tracing::error!("{e}");
+        e
     })?;
-    let mut outbound = ProxyOutbound::new(config).map_err(|e| {
-        let message = format!("构建出站失败: {e}");
-        tracing::error!("{message}");
-        message
-    })?;
-    if outbound.config().ech.is_some() {
-        match outbound.prepare_ech().await {
-            Ok(Some(list)) => tracing::info!("已解析 ECH 配置（{} 字节）", list.len()),
-            Ok(None) => {}
-            Err(e) => {
-                let message = format!("解析 ECH 配置失败: {e}");
-                tracing::error!("{message}");
-                return Err(message);
-            }
-        }
-    }
-    let outbound = Arc::new(outbound);
-    let socks_outbound: Arc<dyn v2rayn_core::Outbound> = outbound.clone();
-    let http_outbound: Arc<dyn v2rayn_core::Outbound> = outbound.clone();
+    let socks_outbound: Arc<dyn Outbound> = prepared.outbound.clone();
+    let http_outbound: Arc<dyn Outbound> = prepared.outbound.clone();
+    let relay = prepared.relay;
     let auth_enabled = socks_auth.is_some();
     let server = Socks5Server::bind(("127.0.0.1", listen_port), socks_auth, socks_outbound)
         .await
@@ -1204,6 +1744,7 @@ async fn do_connect(
         http_addr,
         node_id: node.id.clone(),
         node_name: node.name.clone(),
+        relay,
     });
     Ok(build_snapshot(state).await)
 }
@@ -1356,6 +1897,19 @@ async fn update_settings(
     if settings.socks_username.is_empty() != settings.socks_password.is_empty() {
         return Err("SOCKS5 用户名与密码需同时填写或同时留空".to_string());
     }
+    settings.chain_proxy = settings.chain_proxy.trim().to_string();
+    if !settings.chain_proxy.is_empty() {
+        parse_chain_spec(&settings.chain_proxy)?;
+    }
+    settings.trojan_fallback = settings.trojan_fallback.trim().to_string();
+    if !settings.trojan_fallback.is_empty() {
+        parse_trojan_fallback(&settings.trojan_fallback)?;
+    }
+    settings.proxy_ips = settings.proxy_ips.trim().to_string();
+    parse_proxy_ip_list(&settings.proxy_ips)?;
+    settings.doh_servers = settings.doh_servers.trim().to_string();
+    parse_doh_servers(&settings.doh_servers)?;
+    settings.preferred_ips = settings.preferred_ips.trim().to_string();
     {
         let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         store.settings = settings;
@@ -1400,11 +1954,11 @@ async fn test_nodes(
         started += 1;
         let latency = state.latency.clone();
         let testing = state.testing.clone();
-        let test_url = settings.test_url.clone();
+        let settings = settings.clone();
         let semaphore = semaphore.clone();
         tokio::spawn(async move {
             let _permit = semaphore.acquire_owned().await.ok();
-            let result = measure_node(&node.link, &test_url, timeout).await;
+            let result = measure_node(&node, &settings, timeout).await;
             let entry = match result {
                 Ok(ms) => {
                     tracing::info!("节点「{}」延迟 {} ms", node.name, ms);
@@ -1495,6 +2049,63 @@ fn set_autostart(app: tauri::AppHandle, enabled: bool) -> Result<bool, String> {
         let _ = (app, enabled);
         Err("当前平台不支持开机自启设置".to_string())
     }
+}
+
+#[tauri::command]
+fn parse_preferred_ips(text: String) -> Vec<PreferredIpView> {
+    preferred_views(&text)
+}
+
+#[tauri::command]
+async fn set_node_preferred_ip(
+    state: State<'_, AppState>,
+    id: String,
+    key: Option<String>,
+) -> Result<Snapshot, String> {
+    {
+        let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        let valid_keys: HashSet<String> = parse_preferred_ip_list(&store.settings.preferred_ips)
+            .iter()
+            .map(entry_key)
+            .collect();
+        if let Some(k) = &key {
+            if !valid_keys.contains(k) {
+                return Err("优选 IP 不在当前列表中，请先在设置页保存优选 IP 列表".to_string());
+            }
+        }
+        let Some(node) = store.nodes.iter_mut().find(|n| n.id == id) else {
+            return Err("节点不存在".to_string());
+        };
+        node.preferred_ip = key;
+    }
+    state.save();
+    Ok(build_snapshot(&state).await)
+}
+
+#[tauri::command]
+async fn test_doh(state: State<'_, AppState>, domain: Option<String>) -> Result<Vec<String>, String> {
+    let settings = {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        store.settings.clone()
+    };
+    let domain = domain
+        .map(|d| d.trim().to_string())
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| "cloudflare.com".to_string());
+    let doh = parse_doh_servers(&settings.doh_servers)?;
+    let resolver = DohResolver::new(doh);
+    let started = Instant::now();
+    let addrs = tokio::time::timeout(Duration::from_secs(10), resolver.resolve(&domain))
+        .await
+        .map_err(|_| format!("DoH 解析 {domain} 超时"))?
+        .map_err(|e| format!("DoH 解析 {domain} 失败: {e}"))?;
+    let ips: Vec<String> = addrs.iter().map(|a| a.to_string()).collect();
+    tracing::info!(
+        "DoH 解析 {domain} → {}（{} ms）",
+        ips.join(", "),
+        started.elapsed().as_millis()
+    );
+    Ok(ips)
 }
 
 #[tauri::command]
@@ -1640,7 +2251,10 @@ pub fn run() {
             clear_latency,
             get_autostart,
             set_autostart,
-            clear_logs
+            clear_logs,
+            parse_preferred_ips,
+            set_node_preferred_ip,
+            test_doh
         ])
         .build(tauri::generate_context!())
         .expect("error while building v2rayN Rust application");
@@ -1664,6 +2278,7 @@ mod tests {
     const TROJAN_GRPC: &str = "trojan://secret-pass@grpc.example.com:443?security=tls&type=grpc&servicename=mysvc&authority=grpc.example.com#gRPC-01";
     const VLESS_ECH: &str = "vless://11111111-2222-3333-4444-555555555555@ech.example.com:443?encryption=none&security=tls&sni=ech.example.com&type=ws&path=%2Fws&ech=cloudflare.com%2Bhttps%3A%2F%2Fcloudflare-dns.com%2Fdns-query#ECH-01";
     const VLESS_SS_ENC: &str = "vless://11111111-2222-3333-4444-555555555555@ssws.example.com:443?encryption=none&security=tls&sni=ssws.example.com&type=ws&path=%2Fss%3Fenc%3Daes-256-gcm&enc=aes-256-gcm#SS-WS-01";
+    const VLESS_UUID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
 
     #[test]
     fn extracts_plain_and_base64_links() {
@@ -1880,5 +2495,278 @@ proxies:
         assert_eq!(node.transport, "ws");
         assert!(node.cipher.is_none());
         assert!(node.ech.is_none());
+        assert!(node.preferred_ip.is_none());
+    }
+
+    #[test]
+    fn parses_chain_fallback_and_doh_settings() {
+        let socks = parse_chain_spec("socks5://user:p%40ss@127.0.0.1:1080").unwrap();
+        assert_eq!(socks.kind, "socks5");
+        assert_eq!(socks.host, "127.0.0.1");
+        assert_eq!(socks.port, 1080);
+        assert_eq!(socks.username.as_deref(), Some("user"));
+        assert_eq!(socks.password.as_deref(), Some("p@ss"));
+
+        let http = parse_chain_spec("http://proxy.example.com").unwrap();
+        assert_eq!((http.kind.as_str(), http.host.as_str(), http.port), ("http", "proxy.example.com", 80));
+        assert!(http.username.is_none());
+
+        let https = parse_chain_spec("https://u:p@edge.example.com:8443").unwrap();
+        assert_eq!((https.kind.as_str(), https.port), ("https", 8443));
+        assert_eq!(https.username.as_deref(), Some("u"));
+
+        assert!(parse_chain_spec("").is_err());
+        assert!(parse_chain_spec("turn://u:p@h:3478").is_err());
+        assert!(parse_chain_spec("socks5://host:0").is_err());
+
+        let (host, port, password) = parse_trojan_fallback("trojan://sec%40ret@trojan.example.com:443").unwrap();
+        assert_eq!((host.as_str(), port, password.as_str()), ("trojan.example.com", 443, "sec@ret"));
+        assert!(parse_trojan_fallback("trojan://@host:443").is_err());
+        assert!(parse_trojan_fallback("socks5://x@h:1").is_err());
+
+        let ips = parse_proxy_ip_list("ProxyIP.US.CMLiussss.net\n1.2.3.4:8443, [2001:db8::1]:443\n# comment\n1.2.3.4:8443").unwrap();
+        assert_eq!(
+            ips,
+            vec![
+                "ProxyIP.US.CMLiussss.net:443".to_string(),
+                "1.2.3.4:8443".to_string(),
+                "[2001:db8::1]:443".to_string()
+            ]
+        );
+        assert!(parse_proxy_ip_list("bad:port").is_err());
+
+        let doh = parse_doh_servers("https://223.5.5.5/dns-query, https://dns.alidns.com/resolve\nhttps://223.5.5.5/dns-query").unwrap();
+        assert_eq!(
+            doh,
+            vec![
+                "https://223.5.5.5/dns-query".to_string(),
+                "https://dns.alidns.com/resolve".to_string()
+            ]
+        );
+        assert!(parse_doh_servers("223.5.5.5").is_err());
+        assert!(parse_doh_servers("ftp://x/y").is_err());
+    }
+
+    #[test]
+    fn preferred_ip_views_parse_chain_and_mask_password() {
+        let text = "1.2.3.4#node-one\n5.6.7.8:8443#node-two$socks5://user:pass@proxy.example.com:1080,9.9.9.9:443#node-three";
+        let views = preferred_views(text);
+        assert_eq!(views.len(), 3);
+        assert_eq!(views[0].key, "1.2.3.4:443");
+        assert_eq!(views[0].name, "node-one");
+        assert!(views[0].chain.is_none());
+        assert_eq!(views[1].key, "5.6.7.8:8443");
+        assert_eq!(views[1].name, "node-two");
+        assert_eq!(views[1].chain.as_deref(), Some("socks5://user:***@proxy.example.com:1080"));
+        assert_eq!(views[2].key, "9.9.9.9:443");
+        assert!(views[2].chain.is_none());
+    }
+
+    #[test]
+    fn preferred_ip_override_keeps_authority_and_sni() {
+        let link = "vless://11111111-2222-3333-4444-555555555555@edge.example.com:8443?encryption=none&security=tls&type=ws&path=%2Fws#Edge";
+        let mut cfg = parse_share_link(link).unwrap();
+        assert_eq!(cfg.host_header(), "edge.example.com:8443");
+        assert!(cfg.sni.is_none());
+        let mut node = node_from_link(link, None);
+        node.preferred_ip = Some("1.2.3.4:2053".to_string());
+        let mut settings = Settings::default();
+        settings.preferred_ips = "1.2.3.4:2053#HK-01$socks5://user:pass@127.0.0.1:1080\n5.6.7.8#JP".to_string();
+
+        let chain = apply_preferred_ip(&mut cfg, &node, &settings)
+            .unwrap()
+            .expect("chain from preferred entry");
+        assert_eq!(chain.kind, "socks5");
+        assert_eq!(chain.host, "127.0.0.1");
+        assert_eq!(chain.port, 1080);
+        assert_eq!(chain.username.as_deref(), Some("user"));
+        assert_eq!(chain.password.as_deref(), Some("pass"));
+        assert_eq!(cfg.server, "1.2.3.4");
+        assert_eq!(cfg.port, 2053);
+        assert_eq!(cfg.ws_host.as_deref(), Some("edge.example.com:8443"));
+        assert_eq!(cfg.sni.as_deref(), Some("edge.example.com"));
+        assert_eq!(cfg.host_header(), "edge.example.com:8443");
+
+        point_config_at_relay(&mut cfg, 55555);
+        assert_eq!(cfg.server, "127.0.0.1");
+        assert_eq!(cfg.port, 55555);
+        assert_eq!(cfg.host_header(), "edge.example.com:8443");
+        assert_eq!(cfg.sni.as_deref(), Some("edge.example.com"));
+
+        node.preferred_ip = Some("9.9.9.9:443".to_string());
+        let mut cfg2 = parse_share_link(link).unwrap();
+        assert!(apply_preferred_ip(&mut cfg2, &node, &settings).is_err());
+    }
+
+    async fn echo_roundtrip_via(outbound: &Arc<dyn Outbound>, echo_port: u16) -> Vec<u8> {
+        let target = TargetAddr::from_host_port("127.0.0.1", echo_port);
+        let transport = outbound.connect_tcp(&target).await.expect("connect through outbound");
+        let (mut reader, mut writer) = transport.split();
+        writer.send(Bytes::from_static(b"hello-chain")).await.unwrap();
+        let payload = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut got = Vec::new();
+            while got.len() < b"hello-chain".len() {
+                match reader.recv().await.unwrap() {
+                    Some(chunk) => got.extend_from_slice(&chunk),
+                    None => break,
+                }
+            }
+            got
+        })
+        .await
+        .expect("echo timeout");
+        let _ = writer.close().await;
+        payload
+    }
+
+    #[tokio::test]
+    async fn front_chain_relay_through_socks5_preserves_host_header() {
+        use v2rayn_core::mock_worker::{MockWorker, MockWorkerConfig};
+        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = echo.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    loop {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if stream.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let worker = MockWorker::bind("127.0.0.1:0", MockWorkerConfig::new(VLESS_UUID)).await.unwrap();
+        let worker_addr = worker.local_addr();
+        let records = worker.records.clone();
+        worker.spawn();
+
+        let proxy = Socks5Server::bind(
+            ("127.0.0.1", 0),
+            None,
+            Arc::new(v2rayn_core::DirectOutbound::default()),
+        )
+        .await
+        .unwrap();
+        let proxy_addr = proxy.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = proxy.run_with_shutdown(std::future::pending::<()>()).await;
+        });
+
+        let link = format!(
+            "vless://{VLESS_UUID}@127.0.0.1:{}?encryption=none&security=none&type=ws&host=example.com&path=%2Fvideo%2Ftest%3Fed%3D2560#Chain-Node",
+            worker_addr.port()
+        );
+        let node = node_from_link(&link, None);
+        assert!(node.supported, "node error: {:?}", node.error);
+        let mut settings = Settings::default();
+        settings.chain_proxy = format!("socks5://127.0.0.1:{}", proxy_addr.port());
+        let prepared = prepare_node_outbound(&node, &settings).await.unwrap();
+        let outbound = prepared.outbound.clone();
+        let echoed = echo_roundtrip_via(&outbound, echo_addr.port()).await;
+        assert_eq!(&echoed, b"hello-chain");
+
+        let records = records.lock().unwrap().clone();
+        let last = records.last().expect("worker record");
+        assert_eq!(last.host_header, "example.com");
+        assert!(last.path.starts_with("/video/test"), "path={}", last.path);
+        assert!(last.early_data, "early data should be used: {last:?}");
+    }
+
+    #[tokio::test]
+    async fn trojan_fallback_and_proxyip_fallback_take_over_when_node_fails() {
+        use v2rayn_core::protocol::trojan::parse_request;
+
+        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = echo.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    loop {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if stream.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let dead_port = {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().port()
+        };
+
+        // Raw Trojan fallback server: parses the Trojan request and echoes the rest.
+        let trojan_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let trojan_port = trojan_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = trojan_listener.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf: Vec<u8> = Vec::new();
+                    let raw_index = loop {
+                        let mut tmp = [0u8; 4096];
+                        let n = match stream.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Ok(parsed) = parse_request(&buf, VLESS_UUID) {
+                            break parsed.raw_index;
+                        }
+                    };
+                    if buf.len() > raw_index {
+                        let rest = buf.split_off(raw_index);
+                        let _ = stream.write_all(&rest).await;
+                    }
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        match stream.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if stream.write_all(&tmp[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let link = format!(
+            "vless://{VLESS_UUID}@127.0.0.1:{dead_port}?encryption=none&security=none&type=ws&path=%2Fvideo%2Ftest#Dead-Node"
+        );
+        let node = node_from_link(&link, None);
+        assert!(node.supported, "node error: {:?}", node.error);
+
+        let mut settings = Settings::default();
+        settings.trojan_fallback = format!("trojan://{VLESS_UUID}@127.0.0.1:{trojan_port}");
+        let prepared = prepare_node_outbound(&node, &settings).await.unwrap();
+        let outbound = prepared.outbound.clone();
+        let echoed = echo_roundtrip_via(&outbound, echo_addr.port()).await;
+        assert_eq!(&echoed, b"hello-chain");
+
+        // ProxyIP fallback: direct connect to a dead target fails, so the candidate echo server is used.
+        let mut settings = Settings::default();
+        settings.proxy_ips = format!("127.0.0.1:{}", echo_addr.port());
+        let prepared = prepare_node_outbound(&node, &settings).await.unwrap();
+        let outbound = prepared.outbound.clone();
+        let echoed = echo_roundtrip_via(&outbound, dead_port).await;
+        assert_eq!(&echoed, b"hello-chain");
     }
 }

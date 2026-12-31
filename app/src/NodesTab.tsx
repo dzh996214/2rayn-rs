@@ -105,6 +105,11 @@ function NodeRow({
                   ECH
                 </span>
               )}
+              {node.preferred_ip && (
+                <span className="badge chain" title={`优选 IP ${node.preferred_ip}`}>
+                  优选 IP
+                </span>
+              )}
             </>
           ) : (
             <span className="badge bad" title={node.error ?? ""}>
@@ -241,6 +246,14 @@ export default function NodesTab({
     },
     [setNotice],
   );
+
+  const doSetPreferred = async (nodeId: string, key: string | null) => {
+    try {
+      setSnap(await api.setNodePreferredIp(nodeId, key));
+    } catch (err) {
+      setNotice({ kind: "err", text: errorText(err) });
+    }
+  };
 
   const doClearLatency = async () => {
     try {
@@ -414,6 +427,29 @@ export default function NodesTab({
                     )
                   ) : (
                     <span className="muted">未测试</span>
+                  )}
+                </div>
+              </div>
+              <div className="detail-item wide">
+                <label>优选 IP</label>
+                <div className="detail-value">
+                  <select
+                    className="text-input"
+                    value={selectedNode.preferred_ip ?? ""}
+                    onChange={(e) => void doSetPreferred(selectedNode.id, e.target.value || null)}
+                  >
+                    <option value="">不使用（使用节点原地址 {selectedNode.server}:{selectedNode.port}）</option>
+                    {(snap?.preferred_entries ?? []).map((entry) => (
+                      <option key={entry.key} value={entry.key}>
+                        {entry.name} · {entry.address}:{entry.port}
+                        {entry.chain ? ` · 链式 ${entry.chain}` : ""}
+                      </option>
+                    ))}
+                  </select>
+                  {(snap?.preferred_entries ?? []).length === 0 && (
+                    <span className="muted">
+                      尚无优选 IP：在「设置 → 优选 IP 列表」粘贴列表并保存后，可在这里为节点选择。
+                    </span>
                   )}
                 </div>
               </div>

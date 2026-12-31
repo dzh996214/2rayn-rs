@@ -3910,8 +3910,9 @@ dependencies = [
 
 [[package]]
 name = "v2rayn-app"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
+ "async-trait",
  "base64 0.22.1",
  "bytes",
  "percent-encoding",

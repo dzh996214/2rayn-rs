@@ -1372,3 +1372,49 @@ body {
   color: #ddd6fe;
 }
 
+
+.link-input.small {
+  min-height: 76px;
+}
+
+.badge.chain {
+  background: rgba(129, 140, 248, 0.16);
+  color: #c7d2fe;
+  border-color: rgba(129, 140, 248, 0.35);
+}
+
+.pref-list {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 200px;
+  overflow: auto;
+}
+
+.pref-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: rgba(148, 163, 184, 0.08);
+  font-size: 12.5px;
+}
+
+.pref-name {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 40%;
+}
+
+.pref-addr {
+  color: var(--muted, #94a3b8);
+}
+
+select.text-input {
+  appearance: auto;
+  cursor: pointer;
+}
