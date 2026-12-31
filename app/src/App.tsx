@@ -2,9 +2,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api, copyText, errorText, Notice, platformLabel, Snapshot } from "./api";
 import LogsTab from "./LogsTab";
 import NodesTab from "./NodesTab";
+import RoutingTab from "./RoutingTab";
 import SettingsTab from "./SettingsTab";
 
-type Tab = "nodes" | "settings" | "logs";
+type Tab = "nodes" | "routing" | "settings" | "logs";
 
 export default function App() {
   const [snap, setSnap] = useState<Snapshot | null>(null);
@@ -126,7 +127,7 @@ export default function App() {
             <h1>
               v2rayN <span>Rust</span>
             </h1>
-            <p>VLESS / Trojan · WebSocket + TLS · 本地 SOCKS5 入站</p>
+            <p>VLESS / Trojan / SS · WS / XHTTP / gRPC · 本地 SOCKS5 + HTTP 入站</p>
           </div>
         </div>
 
@@ -134,6 +135,15 @@ export default function App() {
           <button className={`tab${tab === "nodes" ? " active" : ""}`} onClick={() => setTab("nodes")}>
             节点
             {snap && snap.nodes.length > 0 && <span className="tab-count">{snap.nodes.length}</span>}
+          </button>
+          <button
+            className={`tab${tab === "routing" ? " active" : ""}`}
+            onClick={() => setTab("routing")}
+          >
+            路由
+            {snap?.settings.routing_enabled && snap.routing_rules_parsed.length > 0 && (
+              <span className="tab-count">{snap.routing_rules_parsed.length}</span>
+            )}
           </button>
           <button
             className={`tab${tab === "settings" ? " active" : ""}`}
@@ -217,6 +227,9 @@ export default function App() {
             setBusy={setBusy}
             onOpenLogs={() => setTab("logs")}
           />
+        )}
+        {tab === "routing" && (
+          <RoutingTab snap={snap} setSnap={setSnap} setNotice={setNotice} />
         )}
         {tab === "settings" && (
           <SettingsTab

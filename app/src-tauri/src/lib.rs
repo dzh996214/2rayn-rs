@@ -31,7 +31,9 @@ use v2rayn_core::{
 };
 
 pub mod http_inbound;
+pub mod routing;
 use http_inbound::HttpProxyServer;
+use routing::{parse_rules, rule_views, RouteRuleView, RoutingOutbound};
 
 const MAX_LOGS: usize = 400;
 const DEFAULT_LISTEN_PORT: u16 = 1080;
@@ -145,6 +147,10 @@ pub struct Settings {
     pub use_doh: bool,
     #[serde(default)]
     pub preferred_ips: String,
+    #[serde(default)]
+    pub routing_enabled: bool,
+    #[serde(default)]
+    pub routing_rules: String,
 }
 
 impl Default for Settings {
@@ -164,6 +170,8 @@ impl Default for Settings {
             doh_servers: String::new(),
             use_doh: false,
             preferred_ips: String::new(),
+            routing_enabled: false,
+            routing_rules: String::new(),
         }
     }
 }
@@ -212,6 +220,8 @@ pub struct Snapshot {
     pub testing: Vec<String>,
     pub system_proxy_active: bool,
     pub preferred_entries: Vec<PreferredIpView>,
+    pub routing_rules_parsed: Vec<RouteRuleView>,
+    pub routing_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1472,6 +1482,13 @@ async fn prepare_node_outbound(
             });
         }
     }
+    if settings.routing_enabled {
+        let rules = parse_rules(&settings.routing_rules)?;
+        if !rules.is_empty() {
+            tracing::info!("已启用路由规则（{} 条）", rules.len());
+        }
+        primary = Arc::new(RoutingOutbound::new(rules, primary));
+    }
     Ok(PreparedOutbound {
         outbound: primary,
         relay,
@@ -1567,6 +1584,10 @@ async fn build_snapshot(state: &AppState) -> Snapshot {
         .collect();
     testing.sort();
     let preferred_entries = preferred_views(&settings.preferred_ips);
+    let (routing_rules_parsed, routing_error) = match parse_rules(&settings.routing_rules) {
+        Ok(rules) => (rule_views(&rules), None),
+        Err(e) => (Vec::new(), Some(e)),
+    };
     Snapshot {
         nodes,
         selected_id,
@@ -1584,6 +1605,8 @@ async fn build_snapshot(state: &AppState) -> Snapshot {
         testing,
         system_proxy_active: state.system_proxy_active.load(Ordering::SeqCst),
         preferred_entries,
+        routing_rules_parsed,
+        routing_error,
     }
 }
 
@@ -1910,6 +1933,8 @@ async fn update_settings(
     settings.doh_servers = settings.doh_servers.trim().to_string();
     parse_doh_servers(&settings.doh_servers)?;
     settings.preferred_ips = settings.preferred_ips.trim().to_string();
+    settings.routing_rules = settings.routing_rules.trim().to_string();
+    parse_rules(&settings.routing_rules)?;
     {
         let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         store.settings = settings;
@@ -2049,6 +2074,11 @@ fn set_autostart(app: tauri::AppHandle, enabled: bool) -> Result<bool, String> {
         let _ = (app, enabled);
         Err("当前平台不支持开机自启设置".to_string())
     }
+}
+
+#[tauri::command]
+fn preview_routing_rules(text: String) -> Result<Vec<RouteRuleView>, String> {
+    Ok(rule_views(&parse_rules(&text)?))
 }
 
 #[tauri::command]
@@ -2254,7 +2284,8 @@ pub fn run() {
             clear_logs,
             parse_preferred_ips,
             set_node_preferred_ip,
-            test_doh
+            test_doh,
+            preview_routing_rules
         ])
         .build(tauri::generate_context!())
         .expect("error while building v2rayN Rust application");
@@ -2484,6 +2515,14 @@ proxies:
         assert!(!store.settings.minimize_to_tray);
         assert!(store.settings.socks_username.is_empty());
         assert!(store.settings.socks_password.is_empty());
+        assert!(store.settings.chain_proxy.is_empty());
+        assert!(store.settings.trojan_fallback.is_empty());
+        assert!(store.settings.proxy_ips.is_empty());
+        assert!(store.settings.doh_servers.is_empty());
+        assert!(!store.settings.use_doh);
+        assert!(store.settings.preferred_ips.is_empty());
+        assert!(!store.settings.routing_enabled);
+        assert!(store.settings.routing_rules.is_empty());
     }
 
     #[test]
@@ -2678,6 +2717,67 @@ proxies:
         assert_eq!(last.host_header, "example.com");
         assert!(last.path.starts_with("/video/test"), "path={}", last.path);
         assert!(last.early_data, "early data should be used: {last:?}");
+    }
+
+    #[tokio::test]
+    async fn routing_rules_direct_and_block_bypass_the_node() {
+        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = echo.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    loop {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if stream.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let dead_port = {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let link = format!(
+            "vless://{VLESS_UUID}@127.0.0.1:{dead_port}?encryption=none&security=none&type=ws&path=%2Fvideo%2Ftest#Dead-Node"
+        );
+        let node = node_from_link(&link, None);
+        assert!(node.supported, "node error: {:?}", node.error);
+
+        let mut settings = Settings::default();
+        settings.routing_enabled = true;
+        settings.routing_rules = "127.0.0.1,direct".to_string();
+        let prepared = prepare_node_outbound(&node, &settings).await.unwrap();
+        let outbound = prepared.outbound.clone();
+        let echoed = echo_roundtrip_via(&outbound, echo_addr.port()).await;
+        assert_eq!(&echoed, b"hello-chain");
+
+        settings.routing_rules = "127.0.0.1,block".to_string();
+        let prepared = prepare_node_outbound(&node, &settings).await.unwrap();
+        let err = prepared
+            .outbound
+            .connect_tcp(&TargetAddr::from_host_port("127.0.0.1", echo_addr.port()))
+            .await
+            .err()
+            .expect("blocked")
+            .to_string();
+        assert!(err.contains("阻止"), "block error: {err}");
+
+        // routing disabled: the dead node is used, so the connection fails.
+        settings.routing_enabled = false;
+        let prepared = prepare_node_outbound(&node, &settings).await.unwrap();
+        assert!(prepared
+            .outbound
+            .connect_tcp(&TargetAddr::from_host_port("127.0.0.1", echo_addr.port()))
+            .await
+            .is_err());
     }
 
     #[tokio::test]

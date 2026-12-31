@@ -8,25 +8,26 @@
 - **协议与传输**：VLESS / Trojan / Shadowsocks（`aes-128-gcm` / `aes-256-gcm`，含 `vless://…&enc=` 形式）over WebSocket（含 early data）/ XHTTP（stream-one）/ gRPC；ECH（`ech=SNI+DoH`，连接/测速前经 `ProxyOutbound::prepare_ech()` 解析 ECHConfigList）。
 - **节点列表**：选择 / 删除 / 去重 / 持久化；协议、传输（WS / XHTTP / gRPC）、TLS、cipher、ECH 徽标；**节点延迟测试**（经节点建立隧道并请求可配置的 HTTP 测速地址，记录毫秒耗时；支持单节点测速与「全部测速」，并发 6，超时 1-60 秒可配；XHTTP/gRPC/SS/ECH 节点同样可测）。
 - **连接开关**：启动本地 SOCKS5 入站（默认 `127.0.0.1:1080`，可选 RFC 1929 用户名/密码认证）与 HTTP 代理入站（默认 `127.0.0.1:1081`，支持 CONNECT 隧道与普通 HTTP 转发，端口填 0 关闭），经 VLESS/Trojan over WebSocket + TLS 转发；已连接时顶部横幅显示两类代理地址并可一键复制。
-- **页面**：节点页（导入 + 列表 + 当前节点详情含优选 IP 选择 + 最近日志）、设置页（入站端口/认证、测速地址与超时、出站链式/回退、DoH 解析、优选 IP 列表、Windows 系统代理、托盘与开机自启、关于）、日志页（级别过滤、关键字搜索、自动滚动、复制筛选结果、清空）。
+- **页面**：节点页（导入 + 列表 + 当前节点详情含优选 IP 选择 + 最近日志）、路由页（规则编辑、启用开关、校验预览、预设、已解析规则列表）、设置页（入站端口/认证、测速地址与超时、出站链式/回退、DoH 解析、优选 IP 列表、Windows 系统代理、托盘与开机自启、关于）、日志页（级别过滤、关键字搜索、自动滚动、复制筛选结果、清空）。
 - **出站链式 / DoH / 优选 IP**（设置页）：
   - 前置链式代理：`socks5://[user:pass@]host:port`、`http://`（HTTP CONNECT）、`https://`（HTTPS CONNECT）。连接节点服务器时经该代理转发（应用内启动 127.0.0.1 临时中继，保持节点原始 TLS SNI 与 Host/authority 不变）。
   - 回退链：每个连接依次尝试 节点出站 → Trojan 回落（`trojan://密码@host:port`，原始 Trojan 服务器）→ ProxyIP 回退（`host[:port]` 候选列表，直连目标失败时改连候选，可用 DoH 解析候选域名；对应核心 `TrojanFallbackOutbound` / `ProxyIpOutbound`）。
   - DoH 解析：自定义 DoH 服务器（留空用核心默认 223.5.5.5 / 1.1.1.1 / alidns）；「用 DoH 解析节点域名」在连接/测速前解析节点服务器域名并直连解析出的 IP（保持 SNI/Host，失败回退系统 DNS）；设置页可一键测试 DoH 解析。
   - 优选 IP 列表：按 Worker 格式 `IP:port#备注` 解析（核心 `parse_preferred_ip_list`），备注可带 `$socks5://user:pass@host:port`（也支持 `http://` / `https://`）链式代理；设置页实时预览解析结果，节点详情里可为节点选择优选 IP——连接时以优选 IP:port 作为节点服务器地址、保持节点原 SNI/Host，若条目带链式则经该链式代理连接（优先于全局前置代理）。
+- **路由规则（分流）**：`路由` 标签页编辑规则，启用后每个连接（SOCKS5 / HTTP 入站与延迟测试）先按目标地址匹配，自上而下第一条命中生效，未命中走代理。支持 `domain:`（后缀，含子域）/ `full:`（完全匹配）/ `keyword:`（包含）/ `ip:` 与裸 IP / CIDR（IPv4 与 IPv6）→ `direct`（直连）/ `proxy`（代理）/ `block`（阻止）；`#` 注释、行号报错、校验预览、内置「局域网直连」「广告拦截」预设。应用层 `RoutingOutbound` 包装出站链实现，规则存于设置。
 - **桌面增强**：系统托盘（显示主窗口 / 连接·断开 / 退出，左键点击显示窗口）、关闭窗口最小化到托盘、开机自启（tauri-plugin-autostart）。
 - **Windows 系统代理**：连接时写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`（`ProxyEnable=1`、`ProxyServer=http=127.0.0.1:HTTP端口;https=...;socks=127.0.0.1:SOCKS端口`、`ProxyOverride=<local>`）并通知 WinINET 刷新；断开连接或退出程序时自动关闭。其他平台暂不支持（后续做 Android VpnService / iOS NetworkExtension / TUN）。
 
 ## 目录
 
-- `src/` — React + TS 前端（Vite）：`App.tsx`（外壳/标签页/连接控制）、`NodesTab.tsx`、`SettingsTab.tsx`、`LogsTab.tsx`、`api.ts`、`styles.css`
-- `src-tauri/` — Rust 后端与 Tauri 配置（`src/lib.rs` 命令与状态、`src/http_inbound.rs` HTTP 代理入站、`tests/http_inbound.rs` 集成测试），命令：`get_snapshot` / `import_links` / `import_subscription` / `remove_node` / `select_node` / `connect` / `disconnect` / `update_settings` / `test_nodes` / `clear_latency` / `get_autostart` / `set_autostart` / `clear_logs` / `parse_preferred_ips` / `set_node_preferred_ip` / `test_doh`
+- `src/` — React + TS 前端（Vite）：`App.tsx`（外壳/标签页/连接控制）、`NodesTab.tsx`、`RoutingTab.tsx`、`SettingsTab.tsx`、`LogsTab.tsx`、`api.ts`、`styles.css`
+- `src-tauri/` — Rust 后端与 Tauri 配置（`src/lib.rs` 命令与状态、`src/http_inbound.rs` HTTP 代理入站、`src/routing.rs` 路由规则解析与 `RoutingOutbound`、`tests/http_inbound.rs` 集成测试），命令：`get_snapshot` / `import_links` / `import_subscription` / `remove_node` / `select_node` / `connect` / `disconnect` / `update_settings` / `test_nodes` / `clear_latency` / `get_autostart` / `set_autostart` / `clear_logs` / `parse_preferred_ips` / `set_node_preferred_ip` / `test_doh` / `preview_routing_rules`
 - `src-tauri/gen/android/` — 已生成的 Android 工程（Tauri CLI 2.13.1 模板），CI 直接构建
 - `.github/workflows/build.yml` — 三端 CI（位于仓库根）
 
 ## 尚未在 UI 暴露 / 未实现的能力
 
-- 路由规则（域名 / IP / CIDR → 直连 / 代理 / 阻止）与 TUN 模式（Windows Wintun / Android VpnService / iOS NetworkExtension）尚未实现，计划在后续版本加入。
+- TUN 模式（Windows Wintun / Android VpnService / iOS NetworkExtension）尚未实现，计划在后续版本加入。
 - 出站链式的「前置代理」作用于连接节点服务器；核心 `ProxyOutbound` 不接受自定义拨号器，因此应用层用本地 TCP 中继（127.0.0.1 临时端口）+ 保持 SNI/Host 的方式实现；`turn://` / `sstp://` 链式不在支持范围（用户已确认不做）。
 
 ## 本地开发

@@ -1,0 +1,455 @@
+use std::net::IpAddr;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use serde::Serialize;
+use v2rayn_core::addr::{Address, TargetAddr};
+use v2rayn_core::outbound::{DirectOutbound, Outbound};
+use v2rayn_core::transport::BoxedTransport;
+use v2rayn_core::{Error as CoreError, Result as CoreResult};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteAction {
+    Direct,
+    Proxy,
+    Block,
+}
+
+impl RouteAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RouteAction::Direct => "direct",
+            RouteAction::Proxy => "proxy",
+            RouteAction::Block => "block",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum IpMatcher {
+    Exact(IpAddr),
+    Cidr { network: IpAddr, prefix: u8 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Matcher {
+    DomainSuffix(String),
+    DomainFull(String),
+    Keyword(String),
+    Ip(IpMatcher),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteRule {
+    matcher: Matcher,
+    pub action: RouteAction,
+    pub raw: String,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct RouteRuleView {
+    pub line: usize,
+    pub kind: String,
+    pub pattern: String,
+    pub action: String,
+}
+
+fn parse_ip_matcher(input: &str) -> Result<IpMatcher, String> {
+    if let Some((addr, prefix)) = input.split_once('/') {
+        let network: IpAddr = addr
+            .trim()
+            .parse()
+            .map_err(|_| format!("无效的 IP 地址: {addr}"))?;
+        let prefix: u8 = prefix
+            .trim()
+            .parse()
+            .map_err(|_| format!("无效的 CIDR 前缀: {prefix}"))?;
+        let max = if network.is_ipv4() { 32 } else { 128 };
+        if prefix > max {
+            return Err(format!("CIDR 前缀超出范围（最大 {max}）: {input}"));
+        }
+        Ok(IpMatcher::Cidr { network, prefix })
+    } else {
+        let ip: IpAddr = input
+            .trim()
+            .parse()
+            .map_err(|_| format!("无效的 IP 地址: {input}"))?;
+        Ok(IpMatcher::Exact(ip))
+    }
+}
+
+fn parse_rule_line(line: &str, line_no: usize) -> Result<RouteRule, String> {
+    let parts: Vec<&str> = line
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return Err(format!("第 {line_no} 行: 空规则"));
+    }
+    if parts.len() < 2 {
+        return Err(format!(
+            "第 {line_no} 行: 缺少动作（direct / proxy / block）: {line}"
+        ));
+    }
+    if parts.len() > 2 {
+        return Err(format!(
+            "第 {line_no} 行: 规则格式应为「匹配模式,动作」，多余内容: {line}"
+        ));
+    }
+    let action = match parts[1].to_ascii_lowercase().as_str() {
+        "direct" | "直连" => RouteAction::Direct,
+        "proxy" | "代理" => RouteAction::Proxy,
+        "block" | "阻止" => RouteAction::Block,
+        other => {
+            return Err(format!(
+                "第 {line_no} 行: 未知动作 {other}（可用 direct / proxy / block）"
+            ))
+        }
+    };
+    let pattern = parts[0].trim();
+    if pattern.is_empty() {
+        return Err(format!("第 {line_no} 行: 匹配模式为空"));
+    }
+    let lower = pattern.to_ascii_lowercase();
+    let matcher = if let Some(rest) = lower.strip_prefix("domain:") {
+        let suffix = rest.trim().trim_start_matches('.').trim_start_matches("*.").to_string();
+        if suffix.is_empty() {
+            return Err(format!("第 {line_no} 行: 域名后缀为空"));
+        }
+        Matcher::DomainSuffix(suffix)
+    } else if let Some(rest) = lower.strip_prefix("full:") {
+        let domain = rest.trim().to_string();
+        if domain.is_empty() {
+            return Err(format!("第 {line_no} 行: 完整域名为空"));
+        }
+        Matcher::DomainFull(domain)
+    } else if let Some(rest) = lower.strip_prefix("keyword:") {
+        let keyword = rest.trim().to_string();
+        if keyword.is_empty() {
+            return Err(format!("第 {line_no} 行: 关键字为空"));
+        }
+        Matcher::Keyword(keyword)
+    } else if let Some(rest) = lower.strip_prefix("ip:") {
+        Matcher::Ip(parse_ip_matcher(rest).map_err(|e| format!("第 {line_no} 行: {e}"))?)
+    } else if let Some(rest) = lower.strip_prefix("cidr:") {
+        if !rest.contains('/') {
+            return Err(format!("第 {line_no} 行: cidr: 需要网段/前缀 形式: {pattern}"));
+        }
+        Matcher::Ip(parse_ip_matcher(rest).map_err(|e| format!("第 {line_no} 行: {e}"))?)
+    } else if pattern.contains('/') || pattern.parse::<IpAddr>().is_ok() {
+        Matcher::Ip(parse_ip_matcher(&lower).map_err(|e| format!("第 {line_no} 行: {e}"))?)
+    } else {
+        Matcher::DomainSuffix(lower.trim_start_matches('.').trim_start_matches("*.").to_string())
+    };
+    Ok(RouteRule {
+        matcher,
+        action,
+        raw: format!("{},{}", pattern, action.as_str()),
+        line: line_no,
+    })
+}
+
+/// Parses routing rules, one per line: `pattern,action` where action is `direct` / `proxy` /
+/// `block`. Supports `domain:` (suffix), `full:`, `keyword:`, `ip:` / bare IP / CIDR.
+pub fn parse_rules(text: &str) -> Result<Vec<RouteRule>, String> {
+    let mut rules = Vec::new();
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() || line.starts_with("//") {
+            continue;
+        }
+        rules.push(parse_rule_line(line, line_no)?);
+    }
+    Ok(rules)
+}
+
+fn rule_view(rule: &RouteRule) -> RouteRuleView {
+    let (kind, pattern) = match &rule.matcher {
+        Matcher::DomainSuffix(s) => ("domain", s.clone()),
+        Matcher::DomainFull(s) => ("full", s.clone()),
+        Matcher::Keyword(s) => ("keyword", s.clone()),
+        Matcher::Ip(IpMatcher::Exact(ip)) => ("ip", ip.to_string()),
+        Matcher::Ip(IpMatcher::Cidr { network, prefix }) => {
+            ("cidr", format!("{network}/{prefix}"))
+        }
+    };
+    RouteRuleView {
+        line: rule.line,
+        kind: kind.to_string(),
+        pattern,
+        action: rule.action.as_str().to_string(),
+    }
+}
+
+pub fn rule_views(rules: &[RouteRule]) -> Vec<RouteRuleView> {
+    rules.iter().map(rule_view).collect()
+}
+
+fn ip_matches(matcher: &IpMatcher, ip: IpAddr) -> bool {
+    match matcher {
+        IpMatcher::Exact(expected) => *expected == ip,
+        IpMatcher::Cidr { network, prefix } => match (network, ip) {
+            (IpAddr::V4(n), IpAddr::V4(i)) => {
+                let mask = if *prefix == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - *prefix as u32)
+                };
+                (u32::from(*n) & mask) == (u32::from(i) & mask)
+            }
+            (IpAddr::V6(n), IpAddr::V6(i)) => {
+                let mask = if *prefix == 0 {
+                    0
+                } else {
+                    u128::MAX << (128 - *prefix as u32)
+                };
+                (u128::from(*n) & mask) == (u128::from(i) & mask)
+            }
+            _ => false,
+        },
+    }
+}
+
+fn rule_matches(rule: &RouteRule, target: &TargetAddr) -> bool {
+    let host = target.host_string().to_ascii_lowercase();
+    let ip = match &target.address {
+        Address::Ip(ip) => Some(*ip),
+        Address::Domain(_) => host.parse::<IpAddr>().ok(),
+    };
+    match &rule.matcher {
+        Matcher::DomainSuffix(suffix) => {
+            if ip.is_some() {
+                return false;
+            }
+            host == *suffix || host.ends_with(&format!(".{suffix}"))
+        }
+        Matcher::DomainFull(domain) => ip.is_none() && host == *domain,
+        Matcher::Keyword(keyword) => ip.is_none() && host.contains(keyword.as_str()),
+        Matcher::Ip(matcher) => ip.map(|ip| ip_matches(matcher, ip)).unwrap_or(false),
+    }
+}
+
+/// Returns the action of the first matching rule, or `Proxy` when nothing matches.
+pub fn match_action(rules: &[RouteRule], target: &TargetAddr) -> RouteAction {
+    for rule in rules {
+        if rule_matches(rule, target) {
+            return rule.action;
+        }
+    }
+    RouteAction::Proxy
+}
+
+/// Outbound wrapper that routes each connection by target host (domain / IP / CIDR):
+/// `direct` → DirectOutbound, `proxy` → the node outbound chain, `block` → error.
+pub struct RoutingOutbound {
+    rules: Vec<RouteRule>,
+    proxy: Arc<dyn Outbound>,
+    direct: DirectOutbound,
+}
+
+impl RoutingOutbound {
+    pub fn new(rules: Vec<RouteRule>, proxy: Arc<dyn Outbound>) -> Self {
+        Self {
+            rules,
+            proxy,
+            direct: DirectOutbound::default(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Outbound for RoutingOutbound {
+    async fn connect_tcp(&self, target: &TargetAddr) -> CoreResult<BoxedTransport> {
+        match match_action(&self.rules, target) {
+            RouteAction::Direct => {
+                tracing::debug!("路由: {target} → 直连");
+                self.direct.connect_tcp(target).await
+            }
+            RouteAction::Block => {
+                tracing::info!("路由: {target} → 阻止");
+                Err(CoreError::Protocol(format!("已按路由规则阻止: {target}")))
+            }
+            RouteAction::Proxy => self.proxy.connect_tcp(target).await,
+        }
+    }
+
+    async fn dns_query(&self, server: &TargetAddr, query: &[u8]) -> CoreResult<Bytes> {
+        match match_action(&self.rules, server) {
+            RouteAction::Direct => self.direct.dns_query(server, query).await,
+            RouteAction::Block => Err(CoreError::Protocol(format!(
+                "已按路由规则阻止 DNS 查询: {server}"
+            ))),
+            RouteAction::Proxy => self.proxy.dns_query(server, query).await,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target(host: &str, port: u16) -> TargetAddr {
+        TargetAddr::from_host_port(host, port)
+    }
+
+    #[test]
+    fn parses_rules_and_matches_first_hit() {
+        let text = r#"
+# 注释
+domain:example.com,direct
+full:www.google.com,block
+keyword:ads,block
+ip:10.0.0.0/8,direct
+192.168.1.5,block
+2001:db8::/32,direct
+sub.test.org proxy
+"#;
+        let rules = parse_rules(text).unwrap();
+        let views = rule_views(&rules);
+        assert_eq!(views.len(), 7);
+        assert_eq!(views[0].line, 3);
+        assert_eq!(
+            (views[0].kind.as_str(), views[0].pattern.as_str(), views[0].action.as_str()),
+            ("domain", "example.com", "direct")
+        );
+        assert_eq!((views[3].kind.as_str(), views[3].pattern.as_str()), ("cidr", "10.0.0.0/8"));
+        assert_eq!(views[4].kind, "ip");
+        assert_eq!(views[5].kind, "cidr");
+        assert_eq!(views[6].kind, "domain");
+
+        assert_eq!(match_action(&rules, &target("example.com", 443)), RouteAction::Direct);
+        assert_eq!(match_action(&rules, &target("a.b.example.com", 443)), RouteAction::Direct);
+        assert_eq!(match_action(&rules, &target("notexample.com", 443)), RouteAction::Proxy);
+        assert_eq!(match_action(&rules, &target("www.google.com", 443)), RouteAction::Block);
+        assert_eq!(match_action(&rules, &target("mail.google.com", 443)), RouteAction::Proxy);
+        assert_eq!(match_action(&rules, &target("cdn-ads-server.net", 443)), RouteAction::Block);
+        assert_eq!(match_action(&rules, &target("10.1.2.3", 80)), RouteAction::Direct);
+        assert_eq!(match_action(&rules, &target("192.168.1.5", 80)), RouteAction::Block);
+        assert_eq!(match_action(&rules, &target("192.168.1.6", 80)), RouteAction::Proxy);
+        assert_eq!(match_action(&rules, &target("2001:db8::5", 443)), RouteAction::Direct);
+        assert_eq!(match_action(&rules, &target("sub.test.org", 443)), RouteAction::Proxy);
+        // first match wins: example.com rule precedes keyword ads
+        let ordered = parse_rules("keyword:ads,block\ndomain:ads.example.com,direct").unwrap();
+        assert_eq!(match_action(&ordered, &target("ads.example.com", 443)), RouteAction::Block);
+        let ordered2 = parse_rules("domain:ads.example.com,direct\nkeyword:ads,block").unwrap();
+        assert_eq!(match_action(&ordered2, &target("ads.example.com", 443)), RouteAction::Direct);
+        // domain rules never match IP literals
+        let only_domain = parse_rules("domain:1.2.3.4,direct").unwrap();
+        assert_eq!(match_action(&only_domain, &target("1.2.3.4", 443)), RouteAction::Proxy);
+    }
+
+    #[test]
+    fn reports_rule_errors_with_line_numbers() {
+        assert!(parse_rules("domain:example.com").unwrap_err().contains("第 1 行"));
+        assert!(parse_rules("domain:example.com,drop").unwrap_err().contains("未知动作"));
+        assert!(parse_rules("ip:999.1.1.1,direct").unwrap_err().contains("无效的 IP"));
+        assert!(parse_rules("10.0.0.0/33,direct").unwrap_err().contains("CIDR"));
+        assert!(parse_rules("domain:example.com,direct,extra").unwrap_err().contains("多余内容"));
+        assert!(parse_rules("cidr:10.0.0.1,direct").unwrap_err().contains("cidr:"));
+        assert!(parse_rules("domain:,direct").is_err());
+        assert!(parse_rules("# only comment\n\n// another\n").unwrap().is_empty());
+    }
+
+    struct RecordingOutbound {
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Outbound for RecordingOutbound {
+        async fn connect_tcp(&self, target: &TargetAddr) -> CoreResult<BoxedTransport> {
+            self.calls.lock().unwrap().push(format!("tcp:{target}"));
+            Err(CoreError::Protocol("proxy-called".into()))
+        }
+
+        async fn dns_query(&self, server: &TargetAddr, _query: &[u8]) -> CoreResult<Bytes> {
+            self.calls.lock().unwrap().push(format!("dns:{server}"));
+            Err(CoreError::Protocol("proxy-called".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn routing_outbound_dispatches_direct_proxy_block() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = echo.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if stream.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let recorder = Arc::new(RecordingOutbound {
+            calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let rules = parse_rules(&format!(
+            "127.0.0.1,direct\nblocked.test,block\ndomain:proxied.test,proxy"
+        ))
+        .unwrap();
+        let outbound = RoutingOutbound::new(rules, recorder.clone());
+
+        let transport = outbound
+            .connect_tcp(&TargetAddr::ip(echo_addr.ip(), echo_addr.port()))
+            .await
+            .map_err(|e| e.to_string())
+            .expect("direct connect");
+        let (mut reader, mut writer) = transport.split();
+        writer.send(Bytes::from_static(b"ping")).await.unwrap();
+        let chunk = reader.recv().await.unwrap().unwrap();
+        assert_eq!(&chunk[..], b"ping");
+
+        let blocked = outbound
+            .connect_tcp(&TargetAddr::domain("blocked.test", 443))
+            .await
+            .err()
+            .expect("blocked")
+            .to_string();
+        assert!(blocked.contains("阻止"), "blocked error: {blocked}");
+
+        let proxied = outbound
+            .connect_tcp(&TargetAddr::domain("www.proxied.test", 443))
+            .await
+            .err()
+            .expect("proxied")
+            .to_string();
+        assert!(proxied.contains("proxy-called"), "proxied error: {proxied}");
+
+        let default_err = outbound
+            .connect_tcp(&TargetAddr::domain("unmatched.example", 443))
+            .await
+            .err()
+            .expect("default")
+            .to_string();
+        assert!(default_err.contains("proxy-called"), "default error: {default_err}");
+
+        let dns_err = outbound
+            .dns_query(&TargetAddr::domain("blocked.test", 53), b"q")
+            .await
+            .err()
+            .expect("dns blocked")
+            .to_string();
+        assert!(dns_err.contains("阻止 DNS"), "dns error: {dns_err}");
+
+        let calls = recorder.calls.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            vec![
+                "tcp:www.proxied.test:443".to_string(),
+                "tcp:unmatched.example:443".to_string()
+            ]
+        );
+    }
+}

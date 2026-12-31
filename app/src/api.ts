@@ -29,6 +29,13 @@ export interface PreferredIpView {
   chain: string | null;
 }
 
+export interface RouteRuleView {
+  line: number;
+  kind: string;
+  pattern: string;
+  action: string;
+}
+
 export interface LogEntry {
   ts: number;
   level: string;
@@ -50,6 +57,8 @@ export interface Settings {
   doh_servers: string;
   use_doh: boolean;
   preferred_ips: string;
+  routing_enabled: boolean;
+  routing_rules: string;
 }
 
 export interface LatencyResult {
@@ -77,6 +86,8 @@ export interface Snapshot {
   testing: string[];
   system_proxy_active: boolean;
   preferred_entries: PreferredIpView[];
+  routing_rules_parsed: RouteRuleView[];
+  routing_error: string | null;
 }
 
 export interface ImportResult {
@@ -107,6 +118,8 @@ export const api = {
   setNodePreferredIp: (id: string, key: string | null) =>
     invoke<Snapshot>("set_node_preferred_ip", { id, key }),
   testDoh: (domain?: string) => invoke<string[]>("test_doh", { domain: domain ?? null }),
+  previewRoutingRules: (text: string) =>
+    invoke<RouteRuleView[]>("preview_routing_rules", { text }),
 };
 
 export function errorText(err: unknown): string {

@@ -2,7 +2,7 @@
 
 [package]
 name = "v2rayn-app"
-version = "0.4.0"
+version = "0.5.0"
 description = "v2rayN Rust client"
 authors = ["v2rayN Rust contributors"]
 edition = "2021"
