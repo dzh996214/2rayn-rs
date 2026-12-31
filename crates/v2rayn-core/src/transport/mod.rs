@@ -1,5 +1,6 @@
 mod grpc;
 mod h2;
+mod hpke;
 pub mod ss;
 mod stream;
 mod tls;
@@ -19,7 +20,10 @@ pub use ss::{
     SsWriter, SS_MAX_CHUNK, SS_NONCE_LEN, SS_TAG_LEN,
 };
 pub use stream::{connect_tcp, StreamTransport};
-pub use tls::{build_client_tls_config, connect_tls, ensure_crypto_provider};
+pub use tls::{
+    build_client_tls_config, build_client_tls_config_options, build_client_tls_config_with_ech,
+    connect_tls, ensure_crypto_provider,
+};
 pub use ws::{
     decode_early_data, encode_early_data_header, valid_early_data, ws_connect, WsConnectOptions,
     WsConnection, WsReader, WsWriter, EARLY_DATA_MAX_BYTES, EARLY_DATA_MAX_HEADER_LEN,

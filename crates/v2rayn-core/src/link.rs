@@ -192,6 +192,10 @@ fn parse_ss_link(url: &Url) -> Result<ProxyConfig> {
     let mut tls = false;
     let mut ws_host = None;
     let mut ws_path = "/".to_string();
+    let allow_insecure = params
+        .get("allowinsecure")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
     let mut sni = params
         .get("sni")
         .or_else(|| params.get("peer"))
@@ -237,6 +241,7 @@ fn parse_ss_link(url: &Url) -> Result<ProxyConfig> {
     config.alpn = parse_alpn(&params);
     config.ws_path = ws_path;
     config.ws_host = ws_host;
+    config.allow_insecure = allow_insecure;
     config.early_data = Some(0);
     if let Some(ech) = params.get("ech") {
         config.ech = Some(EchConfigLink::parse(ech));
@@ -299,13 +304,10 @@ pub fn parse_share_link(link: &str) -> Result<ProxyConfig> {
             }
         }
     }
-    if let Some(insecure) = params.get("allowinsecure") {
-        if insecure == "1" || insecure.eq_ignore_ascii_case("true") {
-            return Err(Error::Config(
-                "allowInsecure is not supported; configure a trusted CA instead".into(),
-            ));
-        }
-    }
+    let allow_insecure = params
+        .get("allowinsecure")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
 
     let transport = match params.get("type").map(|s| s.to_ascii_lowercase()).as_deref() {
         Some("ws") | None => TransportKind::Ws,
@@ -381,6 +383,7 @@ pub fn parse_share_link(link: &str) -> Result<ProxyConfig> {
     config.alpn = alpn;
     config.ws_path = ws_path;
     config.ws_host = ws_host;
+    config.allow_insecure = allow_insecure;
     config.early_data = if transport == TransportKind::Ws {
         early_data
     } else {

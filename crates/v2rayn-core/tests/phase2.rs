@@ -439,6 +439,30 @@ async fn grpc_custom_framing_roundtrip() {
 
 // ---------------- DoH ----------------
 
+fn test_ech_config_list() -> Vec<u8> {
+    let mut contents = Vec::new();
+    contents.push(1u8);
+    contents.extend_from_slice(&0x0020u16.to_be_bytes());
+    contents.extend_from_slice(&32u16.to_be_bytes());
+    contents.extend_from_slice(&[0x11u8; 32]);
+    contents.extend_from_slice(&4u16.to_be_bytes());
+    contents.extend_from_slice(&0x0001u16.to_be_bytes());
+    contents.extend_from_slice(&0x0001u16.to_be_bytes());
+    contents.push(0u8);
+    let name = b"public.example.com";
+    contents.push(name.len() as u8);
+    contents.extend_from_slice(name);
+    contents.extend_from_slice(&0u16.to_be_bytes());
+    let mut ech_config = Vec::new();
+    ech_config.extend_from_slice(&0xfe0du16.to_be_bytes());
+    ech_config.extend_from_slice(&(contents.len() as u16).to_be_bytes());
+    ech_config.extend_from_slice(&contents);
+    let mut list = Vec::new();
+    list.extend_from_slice(&(ech_config.len() as u16).to_be_bytes());
+    list.extend_from_slice(&ech_config);
+    list
+}
+
 fn dns_response(query: &[u8]) -> Vec<u8> {
     let mut p = 12usize;
     while query[p] != 0 {
@@ -479,10 +503,11 @@ fn dns_response(query: &[u8]) -> Vec<u8> {
             out.extend_from_slice(&rdata);
         }
         65 => {
+            let ech = test_ech_config_list();
             let mut rdata = vec![0, 1, 0];
             rdata.extend_from_slice(&5u16.to_be_bytes());
-            rdata.extend_from_slice(&8u16.to_be_bytes());
-            rdata.extend_from_slice(&[0xfe, 0x0d, 0, 0, 0, 0, 0, 1]);
+            rdata.extend_from_slice(&(ech.len() as u16).to_be_bytes());
+            rdata.extend_from_slice(&ech);
             out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
             out.extend_from_slice(&rdata);
         }
@@ -555,7 +580,7 @@ async fn doh_query_cache_and_ech() {
     })
     .await
     .unwrap();
-    assert_eq!(ech, vec![0xfe, 0x0d, 0, 0, 0, 0, 0, 1]);
+    assert_eq!(ech, test_ech_config_list());
 
     // First server fails fast (connection refused), second one answers.
     let dead_port = {
@@ -1310,6 +1335,29 @@ ss-ws = ss, u.example, 443, encrypt-method=aes-128-gcm, password=pw, plugin=v2ra
     assert_eq!(parsed.configs[3].ws_path, "/ss?enc=aes-256-gcm");
 }
 
+#[test]
+fn ech_client_hello_uses_outer_sni_and_extension() {
+    let list = test_ech_config_list();
+    let alpn = vec!["http/1.1".to_string()];
+    let tls = v2rayn_core::transport::build_client_tls_config_with_ech(&alpn, None, Some(&list))
+        .expect("build TLS config with ECH");
+    let server_name = rustls::pki_types::ServerName::try_from("inner.example.com").unwrap();
+    let mut conn = rustls::ClientConnection::new(tls, server_name).unwrap();
+    let mut out = Vec::new();
+    conn.write_tls(&mut out).unwrap();
+    assert!(out.len() > 100, "expected ClientHello bytes");
+    let contains = |needle: &[u8]| out.windows(needle.len()).any(|w| w == needle);
+    assert!(contains(b"public.example.com"), "outer SNI must be public_name");
+    assert!(
+        !contains(b"inner.example.com"),
+        "inner SNI must be encrypted inside ECH"
+    );
+    assert!(
+        out.windows(2).any(|w| w == [0xfe, 0x0d]),
+        "encrypted_client_hello extension (0xfe0d) must be present"
+    );
+}
+
 #[tokio::test]
 async fn ech_prepare_uses_doh_https_record() {
     let port = start_h2_server(move |request, mut respond| async move {
@@ -1336,8 +1384,168 @@ async fn ech_prepare_uses_doh_https_record() {
     });
     let mut outbound = ProxyOutbound::new(config).unwrap();
     let list = outbound.prepare_ech().await.unwrap().expect("ech list");
-    assert_eq!(list, vec![0xfe, 0x0d, 0, 0, 0, 0, 0, 1]);
+    assert_eq!(list, test_ech_config_list());
     assert_eq!(outbound.config().ech_config_list.as_deref(), Some(&list[..]));
+    let alpn = vec!["http/1.1".to_string()];
+    let tls = v2rayn_core::transport::build_client_tls_config_with_ech(&alpn, None, Some(&list))
+        .expect("build TLS config with ECH");
+    assert_eq!(tls.alpn_protocols, vec![b"http/1.1".to_vec()]);
+}
+
+#[test]
+fn ech_config_list_parsed_from_clash_and_singbox() {
+    let ech_b64 = base64::engine::general_purpose::STANDARD.encode(test_ech_config_list());
+    let clash = format!(
+        r#"
+proxies:
+  - name: "ech-node"
+    type: vless
+    server: e.example
+    port: 443
+    uuid: {UUID}
+    tls: true
+    servername: e.example
+    network: ws
+    ws-opts:
+      path: /ws
+    ech-opts:
+      enable: true
+      config: "{ech_b64}"
+"#
+    );
+    let parsed = parse_subscription_lenient(&clash, SubscriptionFormat::Auto);
+    assert_eq!(parsed.configs.len(), 1, "errors: {:?}", parsed.errors);
+    assert_eq!(
+        parsed.configs[0].ech_config_list.as_deref(),
+        Some(&test_ech_config_list()[..])
+    );
+    assert!(ProxyOutbound::new(parsed.configs[0].clone()).is_ok());
+
+    let singbox = format!(
+        r#"{{
+  "outbounds": [
+    {{"type": "vless", "tag": "ech", "server": "e.example", "server_port": 443, "uuid": "{UUID}",
+      "tls": {{"enabled": true, "server_name": "e.example",
+        "ech": {{"enabled": true, "config": "{ech_b64}"}}}},
+      "transport": {{"type": "ws", "path": "/ws"}}}}
+  ]
+}}"#
+    );
+    let parsed = parse_subscription_lenient(&singbox, SubscriptionFormat::Auto);
+    assert_eq!(parsed.configs.len(), 1, "errors: {:?}", parsed.errors);
+    assert_eq!(
+        parsed.configs[0].ech_config_list.as_deref(),
+        Some(&test_ech_config_list()[..])
+    );
+    assert!(ProxyOutbound::new(parsed.configs[0].clone()).is_ok());
+}
+
+#[test]
+fn allow_insecure_parsed_from_links_and_subscriptions() {
+    let link = format!(
+        "vless://{UUID}@example.com:443?security=tls&type=ws&path=%2F&allowInsecure=1#insecure"
+    );
+    let cfg = v2rayn_core::parse_share_link(&link).unwrap();
+    assert!(cfg.allow_insecure);
+
+    let clash = format!(
+        r#"
+proxies:
+  - name: "self-signed"
+    type: vless
+    server: s.example
+    port: 443
+    uuid: {UUID}
+    tls: true
+    skip-cert-verify: true
+    network: ws
+    ws-opts:
+      path: /ws
+"#
+    );
+    let parsed = parse_subscription_lenient(&clash, SubscriptionFormat::Auto);
+    assert_eq!(parsed.configs.len(), 1, "errors: {:?}", parsed.errors);
+    assert!(parsed.configs[0].allow_insecure);
+
+    let surge = format!(
+        "insecure = vless, s.example, 443, username={UUID}, tls=true, ws=true, ws-path=/ws, skip-cert-verify=true
+"
+    );
+    let parsed = parse_subscription_lenient(&surge, SubscriptionFormat::Auto);
+    assert_eq!(parsed.configs.len(), 1, "errors: {:?}", parsed.errors);
+    assert!(parsed.configs[0].allow_insecure);
+
+    let singbox = format!(
+        r#"{{
+  "outbounds": [
+    {{"type": "trojan", "tag": "t1", "server": "k.example", "server_port": 443, "password": "pw",
+      "tls": {{"enabled": true, "server_name": "k.example", "insecure": true}},
+      "transport": {{"type": "ws", "path": "/ws"}}}}
+  ]
+}}"#
+    );
+    let parsed = parse_subscription_lenient(&singbox, SubscriptionFormat::Auto);
+    assert_eq!(parsed.configs.len(), 1, "errors: {:?}", parsed.errors);
+    assert!(parsed.configs[0].allow_insecure);
+
+    let mut config = ProxyConfig::new(
+        ProtocolConfig::Vless {
+            uuid: UUID.to_string(),
+        },
+        "127.0.0.1",
+        443,
+    );
+    config.allow_insecure = true;
+    assert!(ProxyOutbound::new(config).is_ok());
+}
+
+#[tokio::test]
+async fn allow_insecure_tls_handshake_with_untrusted_certificate() {
+    let (ca_pem, cert_der, key_der) = generate_tls();
+    let server_tls =
+        build_server_tls_config(cert_der, key_der, Some(vec![b"http/1.1".to_vec()])).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let acceptor = tokio_rustls::TlsAcceptor::from(server_tls.clone());
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let mut buf = [0u8; 64];
+                if let Ok(n) = tls.read(&mut buf).await {
+                    if n > 0 {
+                        let _ = tls.write_all(&buf[..n]).await;
+                        let _ = tls.flush().await;
+                    }
+                }
+            });
+        }
+    });
+    let alpn = vec!["http/1.1".to_string()];
+    let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let strict = v2rayn_core::transport::build_client_tls_config_options(&alpn, None, None, false)
+        .unwrap();
+    assert!(
+        v2rayn_core::transport::connect_tls(tcp, "localhost", strict)
+            .await
+            .is_err(),
+        "self-signed certificate must be rejected without allow_insecure"
+    );
+
+    let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let insecure =
+        v2rayn_core::transport::build_client_tls_config_options(&alpn, None, None, true).unwrap();
+    let mut tls = v2rayn_core::transport::connect_tls(tcp, "localhost", insecure)
+        .await
+        .expect("allow_insecure handshake");
+    tls.write_all(b"insecure tls ok").await.unwrap();
+    tls.flush().await.unwrap();
+    let mut got = [0u8; 15];
+    tls.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"insecure tls ok");
+    let _ = ca_pem;
 }
 
 fn generate_tls() -> (String, Vec<u8>, Vec<u8>) {

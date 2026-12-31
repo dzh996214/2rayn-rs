@@ -14,7 +14,7 @@ use crate::protocol::{Command, ProxyProtocol};
 use crate::transport::ss::{derive_master_key, SsMethod, SsReader, SsWriter};
 use crate::transport::xhttp::{build_xhttp_padding_header, xhttp_identifiers};
 use crate::transport::{
-    build_client_tls_config, connect_tcp, connect_tls, encode_grpc_frame, h2_open_post, ws_connect,
+    build_client_tls_config_options, connect_tcp, connect_tls, encode_grpc_frame, h2_open_post, ws_connect,
     AsyncStream, BoxedTransport, GrpcTransport, H2RequestOptions, Transport, TransportRead,
     TransportWrite, WsConnectOptions, EARLY_DATA_MAX_BYTES,
 };
@@ -69,6 +69,7 @@ pub struct ProxyConfig {
     pub ws_host: Option<String>,
     pub early_data: Option<usize>,
     pub ca_pem: Option<String>,
+    pub allow_insecure: bool,
     pub connect_timeout: Duration,
     pub user_agent: Option<String>,
     pub ech: Option<EchConfigLink>,
@@ -89,6 +90,7 @@ impl ProxyConfig {
             ws_host: None,
             early_data: None,
             ca_pem: None,
+            allow_insecure: false,
             connect_timeout: Duration::from_secs(10),
             user_agent: None,
             ech: None,
@@ -226,6 +228,17 @@ impl ProxyConfig {
     }
 }
 
+fn resolved_alpn(config: &ProxyConfig) -> Vec<String> {
+    if !config.alpn.is_empty() {
+        config.alpn.clone()
+    } else {
+        match config.transport {
+            TransportKind::Ws => vec!["http/1.1".to_string()],
+            TransportKind::Xhttp | TransportKind::Grpc => vec!["h2".to_string()],
+        }
+    }
+}
+
 pub struct ProxyOutbound {
     config: ProxyConfig,
     protocol: Arc<dyn ProxyProtocol>,
@@ -250,15 +263,13 @@ impl ProxyOutbound {
         }
         let protocol = config.build_protocol()?;
         let tls_config = if config.tls {
-            let alpn = if !config.alpn.is_empty() {
-                config.alpn.clone()
-            } else {
-                match config.transport {
-                    TransportKind::Ws => vec!["http/1.1".to_string()],
-                    TransportKind::Xhttp | TransportKind::Grpc => vec!["h2".to_string()],
-                }
-            };
-            Some(build_client_tls_config(&alpn, config.ca_pem.as_deref())?)
+            let alpn = resolved_alpn(&config);
+            Some(build_client_tls_config_options(
+                &alpn,
+                config.ca_pem.as_deref(),
+                config.ech_config_list.as_deref(),
+                config.allow_insecure,
+            )?)
         } else {
             None
         };
@@ -283,13 +294,23 @@ impl ProxyOutbound {
         &mut self.config
     }
 
-    /// Resolves the ECHConfigList from the configured `ech=SNI+DoH` source and stores it.
+    /// Resolves the ECHConfigList from the configured `ech=SNI+DoH` source, stores it, and
+    /// rebuilds the TLS client config with ECH enabled.
     pub async fn prepare_ech(&mut self) -> Result<Option<Vec<u8>>> {
         let Some(ech) = self.config.ech.clone() else {
             return Ok(None);
         };
         let list = crate::dns::fetch_ech_config_list(&ech).await?;
         self.config.ech_config_list = Some(list.clone());
+        if self.config.tls {
+            let alpn = resolved_alpn(&self.config);
+            self.tls_config = Some(build_client_tls_config_options(
+                &alpn,
+                self.config.ca_pem.as_deref(),
+                Some(&list),
+                self.config.allow_insecure,
+            )?);
+        }
         Ok(Some(list))
     }
 

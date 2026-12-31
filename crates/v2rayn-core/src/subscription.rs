@@ -29,7 +29,7 @@ pub struct SubscriptionParse {
     pub errors: Vec<String>,
 }
 
-fn decode_base64_any(input: &str) -> Option<String> {
+fn decode_base64_bytes(input: &str) -> Option<Vec<u8>> {
     let cleaned: String = input.chars().filter(|c| !c.is_whitespace()).collect();
     if cleaned.is_empty() {
         return None;
@@ -42,10 +42,13 @@ fn decode_base64_any(input: &str) -> Option<String> {
     if rem != 0 {
         padded.push_str(&"=".repeat(4 - rem));
     }
-    let bytes = base64::engine::general_purpose::STANDARD
+    base64::engine::general_purpose::STANDARD
         .decode(padded.as_bytes())
-        .ok()?;
-    String::from_utf8(bytes).ok()
+        .ok()
+}
+
+fn decode_base64_any(input: &str) -> Option<String> {
+    String::from_utf8(decode_base64_bytes(input)?).ok()
 }
 
 fn detect_format(content: &str) -> SubscriptionFormat {
@@ -370,11 +373,10 @@ fn parse_clash_proxy(item: &YamlValue) -> Result<ProxyConfig> {
         .and_then(yaml_str)
         .and_then(|s| s.trim().parse::<u16>().ok())
         .ok_or_else(|| Error::Config("invalid port".into()))?;
-    if item.get("skip-cert-verify").and_then(yaml_bool) == Some(true) {
-        return Err(Error::Config(
-            "skip-cert-verify is not supported; configure a trusted CA instead".into(),
-        ));
-    }
+    let allow_insecure = item
+        .get("skip-cert-verify")
+        .and_then(yaml_bool)
+        .unwrap_or(false);
     if item.get("reality-opts").is_some() {
         return Err(Error::Config("reality is not supported".into()));
     }
@@ -385,6 +387,12 @@ fn parse_clash_proxy(item: &YamlValue) -> Result<ProxyConfig> {
         .and_then(yaml_str)
         .filter(|s| !s.is_empty());
     let alpn = item.get("alpn").map(yaml_alpn).unwrap_or_default();
+    let ech_config_list = item
+        .get("ech-opts")
+        .filter(|opts| opts.get("enable").and_then(yaml_bool) != Some(false))
+        .and_then(|opts| opts.get("config"))
+        .and_then(yaml_str)
+        .and_then(|encoded| decode_base64_bytes(&encoded));
     match kind.as_str() {
         "vless" | "trojan" => {
             let flow = item.get("flow").and_then(yaml_str).unwrap_or_default();
@@ -480,6 +488,8 @@ fn parse_clash_proxy(item: &YamlValue) -> Result<ProxyConfig> {
             cfg.alpn = alpn;
             cfg.ws_path = ws_path;
             cfg.ws_host = ws_host;
+            cfg.allow_insecure = allow_insecure;
+            cfg.ech_config_list = ech_config_list;
             cfg.early_data = early_data;
             finish_config(cfg)
         }
@@ -534,9 +544,11 @@ fn parse_clash_proxy(item: &YamlValue) -> Result<ProxyConfig> {
                     }
                 }
             }
-            build_ss(
+            let mut cfg = build_ss(
                 &server, port, &method, &password, tls, host, path, sni, alpn,
-            )
+            )?;
+            cfg.allow_insecure = allow_insecure;
+            Ok(cfg)
         }
         other => Err(Error::Config(format!(
             "unsupported clash proxy type: {other}"
@@ -622,15 +634,10 @@ fn parse_surge_line(line: &str) -> Result<ProxyConfig> {
             }
         }
     }
-    if params
+    let allow_insecure = params
         .get("skip-cert-verify")
         .and_then(|v| parse_bool_str(v))
-        == Some(true)
-    {
-        return Err(Error::Config(
-            "skip-cert-verify is not supported; configure a trusted CA instead".into(),
-        ));
-    }
+        .unwrap_or(false);
     let sni = params
         .get("sni")
         .or_else(|| params.get("peer"))
@@ -683,6 +690,7 @@ fn parse_surge_line(line: &str) -> Result<ProxyConfig> {
             cfg.sni = sni;
             cfg.ws_path = ws_path;
             cfg.ws_host = ws_host;
+            cfg.allow_insecure = allow_insecure;
             finish_config(cfg)
         }
         "ss" | "shadowsocks" => {
@@ -712,9 +720,11 @@ fn parse_surge_line(line: &str) -> Result<ProxyConfig> {
             } else {
                 path
             };
-            build_ss(
+            let mut cfg = build_ss(
                 &server, port, &method, &password, tls, host, path, sni, Vec::new(),
-            )
+            )?;
+            cfg.allow_insecure = allow_insecure;
+            Ok(cfg)
         }
         other => Err(Error::Config(format!(
             "unsupported surge proxy type: {other}"
@@ -813,16 +823,21 @@ fn parse_singbox_outbound(item: &JsonValue, kind: &str) -> Result<ProxyConfig> {
         .and_then(|t| t.get("enabled"))
         .and_then(json_bool)
         .unwrap_or(false);
+    let allow_insecure = tls_obj
+        .and_then(|t| t.get("insecure"))
+        .and_then(json_bool)
+        .unwrap_or(false);
     if let Some(t) = tls_obj {
-        if t.get("insecure").and_then(json_bool) == Some(true) {
-            return Err(Error::Config(
-                "insecure TLS is not supported; configure a trusted CA instead".into(),
-            ));
-        }
         if t.get("reality").is_some() {
             return Err(Error::Config("reality is not supported".into()));
         }
     }
+    let ech_config_list = tls_obj
+        .and_then(|t| t.get("ech"))
+        .filter(|ech| ech.get("enabled").and_then(json_bool) != Some(false))
+        .and_then(|ech| ech.get("config"))
+        .and_then(json_str)
+        .and_then(|encoded| decode_base64_bytes(&encoded));
     let sni = tls_obj
         .and_then(|t| t.get("server_name"))
         .and_then(json_str)
@@ -916,6 +931,8 @@ fn parse_singbox_outbound(item: &JsonValue, kind: &str) -> Result<ProxyConfig> {
     cfg.alpn = alpn;
     cfg.ws_path = ws_path;
     cfg.ws_host = ws_host;
+    cfg.allow_insecure = allow_insecure;
+    cfg.ech_config_list = ech_config_list;
     cfg.early_data = early_data;
     finish_config(cfg)
 }
