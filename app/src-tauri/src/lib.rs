@@ -1886,6 +1886,110 @@ async fn prepare_node_outbound_with_geo(
     })
 }
 
+struct LatencyResponse {
+    reusable: bool,
+}
+
+fn chunked_body_complete(body: &[u8]) -> bool {
+    let mut pos = 0usize;
+    loop {
+        let Some(rel) = body[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return false;
+        };
+        let line = String::from_utf8_lossy(&body[pos..pos + rel]);
+        let size = usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16).unwrap_or(0);
+        pos += rel + 2;
+        if size == 0 {
+            return body[pos..].starts_with(b"\r\n")
+                || body[pos..].windows(4).any(|w| w == b"\r\n\r\n");
+        }
+        if body.len() < pos + size + 2 {
+            return false;
+        }
+        pos += size + 2;
+    }
+}
+
+/// Reads one HTTP/1.1 response, returning the time to first byte (relative to `started`) and
+/// whether the tunnel can carry another keep-alive request.
+async fn read_latency_response(
+    reader: &mut Box<dyn v2rayn_core::transport::TransportRead>,
+    started: Instant,
+) -> Result<(u64, LatencyResponse), String> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut ttfb_ms: Option<u64> = None;
+    let head_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() > 64 * 1024 {
+            return Err("响应头过大".to_string());
+        }
+        match reader.recv().await.map_err(|e| format!("读取响应失败: {e}"))? {
+            Some(chunk) if !chunk.is_empty() => {
+                if ttfb_ms.is_none() {
+                    ttfb_ms = Some(started.elapsed().as_millis() as u64);
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Some(_) => {}
+            None => return Err("连接在收到响应前关闭".to_string()),
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]);
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    if !status_line.starts_with("HTTP/") {
+        return Err("代理返回的不是 HTTP 响应".to_string());
+    }
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    let mut close = false;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            let name = name.trim().to_ascii_lowercase();
+            let value = value.trim().to_ascii_lowercase();
+            match name.as_str() {
+                "content-length" => content_length = value.parse().ok(),
+                "transfer-encoding" if value.contains("chunked") => chunked = true,
+                "connection" if value.contains("close") => close = true,
+                _ => {}
+            }
+        }
+    }
+    let ttfb = |ttfb_ms: Option<u64>| ttfb_ms.unwrap_or_else(|| started.elapsed().as_millis() as u64);
+    let no_body = (100..200).contains(&status) || status == 204 || status == 304;
+    if close || no_body {
+        return Ok((ttfb(ttfb_ms), LatencyResponse { reusable: !close }));
+    }
+    if chunked {
+        let mut body = buf[head_end..].to_vec();
+        while !chunked_body_complete(&body) {
+            match reader.recv().await.map_err(|e| format!("读取响应失败: {e}"))? {
+                Some(chunk) => body.extend_from_slice(&chunk),
+                None => return Ok((ttfb(ttfb_ms), LatencyResponse { reusable: false })),
+            }
+        }
+        return Ok((ttfb(ttfb_ms), LatencyResponse { reusable: true }));
+    }
+    if let Some(len) = content_length {
+        let mut body_len = buf.len() - head_end;
+        while body_len < len {
+            match reader.recv().await.map_err(|e| format!("读取响应失败: {e}"))? {
+                Some(chunk) => body_len += chunk.len(),
+                None => return Ok((ttfb(ttfb_ms), LatencyResponse { reusable: false })),
+            }
+        }
+        return Ok((ttfb(ttfb_ms), LatencyResponse { reusable: true }));
+    }
+    Ok((ttfb(ttfb_ms), LatencyResponse { reusable: false }))
+}
+
 async fn measure_node(
     node: &Node,
     settings: &Settings,
@@ -1913,32 +2017,50 @@ async fn measure_node(
     let prepared = prepare_node_outbound_with_geo(node, settings, geo).await?;
     let outbound = &prepared.outbound;
     let target = TargetAddr::from_host_port(&host, port);
+    let request = Bytes::from(format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: v2rayN-Rust/{}\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n",
+        env!("CARGO_PKG_VERSION")
+    ));
     let started = Instant::now();
     let work = async {
         let transport = outbound
             .connect_tcp(&target)
             .await
             .map_err(|e| format!("建立隧道失败: {e}"))?;
+        let cold_ms = started.elapsed().as_millis() as u64;
         let (mut reader, mut writer) = transport.split();
-        let request = format!(
-            "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: v2rayN-Rust/{}\r\nAccept: */*\r\nConnection: close\r\n\r\n",
-            env!("CARGO_PKG_VERSION")
-        );
+        // 与 v2rayN 真连接延迟一致：同一隧道上连续发两次请求，取较小值（已建连后的 TTFB），
+        // 不把 TCP/TLS/WS 握手与首次出站连接算进延迟。
         writer
-            .send(Bytes::from(request))
+            .send(request.clone())
             .await
             .map_err(|e| format!("发送请求失败: {e}"))?;
-        match reader.recv().await.map_err(|e| format!("读取响应失败: {e}"))? {
-            Some(chunk) if chunk.starts_with(b"HTTP/") => {
-                let _ = writer.close().await;
-                Ok::<(), String>(())
-            }
-            Some(_) => Err("代理返回的不是 HTTP 响应".to_string()),
-            None => Err("连接在收到响应前关闭".to_string()),
+        let (first_ms, first) = read_latency_response(&mut reader, Instant::now()).await?;
+        let mut best_ms = first_ms;
+        if first.reusable {
+            let started = Instant::now();
+            writer
+                .send(request)
+                .await
+                .map_err(|e| format!("发送请求失败: {e}"))?;
+            let (second_ms, _) = read_latency_response(&mut reader, started).await?;
+            best_ms = best_ms.min(second_ms);
         }
+        Ok::<(u64, u64, Box<dyn v2rayn_core::transport::TransportWrite>), String>((
+            best_ms, cold_ms, writer,
+        ))
     };
     match tokio::time::timeout(timeout, work).await {
-        Ok(Ok(())) => Ok(started.elapsed().as_millis() as u64),
+        Ok(Ok((ms, cold_ms, mut writer))) => {
+            let _ = tokio::time::timeout(Duration::from_secs(1), writer.close()).await;
+            tracing::debug!(
+                "节点「{}」冷连接 {} ms，预热后真连接延迟 {} ms",
+                node.name,
+                cold_ms,
+                ms
+            );
+            Ok(ms)
+        }
         Ok(Err(e)) => Err(e),
         Err(_) => Err("超时".to_string()),
     }
@@ -2987,7 +3109,6 @@ async fn sort_nodes_by_delay(state: State<'_, AppState>) -> Result<Snapshot, Str
 }
 
 async fn tcping_node(node: &Node, timeout: Duration) -> Result<u64, String> {
-    let started = Instant::now();
     let addrs: Vec<std::net::SocketAddr> =
         tokio::net::lookup_host((node.server.as_str(), node.port))
             .await
@@ -2996,6 +3117,7 @@ async fn tcping_node(node: &Node, timeout: Duration) -> Result<u64, String> {
     if addrs.is_empty() {
         return Err("无法解析服务器地址".to_string());
     }
+    let started = Instant::now();
     let mut last_err = "连接失败".to_string();
     for addr in addrs {
         match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
@@ -4741,5 +4863,180 @@ proxies:
         let outbound = prepared.outbound.clone();
         let echoed = echo_roundtrip_via(&outbound, dead_port).await;
         assert_eq!(&echoed, b"hello-chain");
+    }
+
+    async fn spawn_test_http_server(
+        response: Option<&'static [u8]>,
+    ) -> (u16, Arc<Mutex<Vec<usize>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let counts: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
+        let counts_task = counts.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let counts = counts_task.clone();
+                tokio::spawn(async move {
+                    let idx = {
+                        let mut guard = counts.lock().unwrap();
+                        guard.push(0);
+                        guard.len() - 1
+                    };
+                    let mut buf: Vec<u8> = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        let n = match stream.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                        while let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            buf.drain(..pos + 4);
+                            counts.lock().unwrap()[idx] += 1;
+                            if let Some(resp) = response {
+                                if stream.write_all(resp).await.is_err() {
+                                    return;
+                                }
+                                let _ = stream.flush().await;
+                                let text = String::from_utf8_lossy(resp).to_ascii_lowercase();
+                                if text.contains("connection: close") {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        (port, counts)
+    }
+
+    async fn mock_latency_node(worker_port: u16, http_port: u16, name: &str) -> (Node, Settings) {
+        let link = format!(
+            "vless://{VLESS_UUID}@127.0.0.1:{worker_port}?encryption=none&security=none&type=ws&path=%2Fvideo%2Ftest%3Fed%3D2048#{name}"
+        );
+        let node = node_from_link(&link, None);
+        assert!(node.supported, "node error: {:?}", node.error);
+        let mut settings = Settings::default();
+        settings.routing_enabled = false;
+        settings.test_url = format!("http://127.0.0.1:{http_port}/generate_204");
+        (node, settings)
+    }
+
+    #[tokio::test]
+    async fn measure_node_reports_warm_keepalive_ttfb() {
+        use v2rayn_core::mock_worker::{MockWorker, MockWorkerConfig};
+        let (http_port, counts) = spawn_test_http_server(Some(
+            b"HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n",
+        ))
+        .await;
+        let worker = MockWorker::bind("127.0.0.1:0", MockWorkerConfig::new(VLESS_UUID))
+            .await
+            .unwrap();
+        let worker_port = worker.local_addr().port();
+        worker.spawn();
+        let (node, settings) = mock_latency_node(worker_port, http_port, "KeepAlive").await;
+        let ms = measure_node(&node, &settings, Duration::from_secs(5), None)
+            .await
+            .unwrap();
+        assert!(ms < 1000, "warm ping should be quick, got {ms}ms");
+        assert_eq!(
+            counts.lock().unwrap().clone(),
+            vec![2],
+            "warmup and measured request should share one keep-alive tunnel"
+        );
+    }
+
+    #[tokio::test]
+    async fn measure_node_handles_connection_close() {
+        use v2rayn_core::mock_worker::{MockWorker, MockWorkerConfig};
+        let (http_port, counts) = spawn_test_http_server(Some(
+            b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
+        ))
+        .await;
+        let worker = MockWorker::bind("127.0.0.1:0", MockWorkerConfig::new(VLESS_UUID))
+            .await
+            .unwrap();
+        let worker_port = worker.local_addr().port();
+        worker.spawn();
+        let (node, settings) = mock_latency_node(worker_port, http_port, "Close").await;
+        let ms = measure_node(&node, &settings, Duration::from_secs(5), None)
+            .await
+            .unwrap();
+        assert!(ms < 1000, "got {ms}ms");
+        assert_eq!(counts.lock().unwrap().clone(), vec![1]);
+    }
+
+    #[tokio::test]
+    async fn measure_node_drains_keepalive_body_before_second_request() {
+        use v2rayn_core::mock_worker::{MockWorker, MockWorkerConfig};
+        let responses: [&'static [u8]; 2] = [
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+        ];
+        for response in responses {
+            let (http_port, counts) = spawn_test_http_server(Some(response)).await;
+            let worker = MockWorker::bind("127.0.0.1:0", MockWorkerConfig::new(VLESS_UUID))
+                .await
+                .unwrap();
+            let worker_port = worker.local_addr().port();
+            worker.spawn();
+            let (node, settings) = mock_latency_node(worker_port, http_port, "Body").await;
+            let ms = measure_node(&node, &settings, Duration::from_secs(5), None)
+                .await
+                .unwrap();
+            assert!(ms < 1000, "got {ms}ms");
+            assert_eq!(
+                counts.lock().unwrap().clone(),
+                vec![2],
+                "second request should reuse the tunnel after draining the body"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn measure_node_rejects_non_http_response() {
+        use v2rayn_core::mock_worker::{MockWorker, MockWorkerConfig};
+        let (http_port, _) = spawn_test_http_server(Some(b"NOT HTTP\r\n\r\n")).await;
+        let worker = MockWorker::bind("127.0.0.1:0", MockWorkerConfig::new(VLESS_UUID))
+            .await
+            .unwrap();
+        let worker_port = worker.local_addr().port();
+        worker.spawn();
+        let (node, settings) = mock_latency_node(worker_port, http_port, "Garbage").await;
+        let err = measure_node(&node, &settings, Duration::from_secs(5), None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("代理返回的不是 HTTP 响应"), "err={err}");
+    }
+
+    #[tokio::test]
+    async fn measure_node_times_out_when_no_response() {
+        use v2rayn_core::mock_worker::{MockWorker, MockWorkerConfig};
+        let (http_port, _) = spawn_test_http_server(None).await;
+        let worker = MockWorker::bind("127.0.0.1:0", MockWorkerConfig::new(VLESS_UUID))
+            .await
+            .unwrap();
+        let worker_port = worker.local_addr().port();
+        worker.spawn();
+        let (node, settings) = mock_latency_node(worker_port, http_port, "Hang").await;
+        let err = measure_node(&node, &settings, Duration::from_millis(400), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "超时");
+    }
+
+    #[tokio::test]
+    async fn tcping_node_connects_to_local_listener() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let link = format!(
+            "vless://{VLESS_UUID}@127.0.0.1:{port}?encryption=none&security=none&type=ws#Tcp"
+        );
+        let node = node_from_link(&link, None);
+        let ms = tcping_node(&node, Duration::from_secs(2)).await.unwrap();
+        assert!(ms < 1000, "got {ms}ms");
     }
 }

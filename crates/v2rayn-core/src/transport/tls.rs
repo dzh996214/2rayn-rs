@@ -16,7 +16,20 @@ pub fn ensure_crypto_provider() {
 
 #[allow(deprecated)]
 fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+    PROVIDER
+        .get_or_init(|| {
+            let mut provider = rustls::crypto::ring::default_provider();
+            // The ring provider lists secp384r1 first; TLS 1.3 edges such as Cloudflare answer
+            // that key share with a HelloRetryRequest, adding a full round trip to every
+            // handshake. Offer X25519 first so the handshake completes in one round trip.
+            provider.kx_groups.sort_by_key(|group| match group.name() {
+                rustls::NamedGroup::X25519 => 0,
+                _ => 1,
+            });
+            Arc::new(provider)
+        })
+        .clone()
 }
 
 #[derive(Debug)]
@@ -142,4 +155,23 @@ pub async fn connect_tls(
         .await
         .map_err(|e| Error::Tls(format!("handshake failed: {e}")))?;
     Ok(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offers_x25519_key_share_first() {
+        let provider = crypto_provider();
+        assert_eq!(provider.kx_groups[0].name(), rustls::NamedGroup::X25519);
+        assert!(provider
+            .kx_groups
+            .iter()
+            .any(|group| group.name() == rustls::NamedGroup::secp256r1));
+        assert!(provider
+            .kx_groups
+            .iter()
+            .any(|group| group.name() == rustls::NamedGroup::secp384r1));
+    }
 }
