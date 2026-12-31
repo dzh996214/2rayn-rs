@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -230,29 +231,81 @@ fn ip_matches(matcher: &IpMatcher, ip: IpAddr) -> bool {
 }
 
 /// Loaded GeoIP / GeoSite databases used by `geoip:<code>` / `geosite:<code>` rules.
+/// Databases may be selectively loaded: only codes referenced by the active rules are parsed,
+/// while `geoip_codes` / `geosite_codes` record every code present in the source files.
 pub struct GeoRules {
     pub geoip: Option<GeoIpDatabase>,
     pub geosite: Option<GeoSiteDatabase>,
+    geoip_codes: HashSet<String>,
+    geosite_codes: HashSet<String>,
+    geoip_total: usize,
+    geosite_total: usize,
 }
 
 impl GeoRules {
     pub fn new(geoip: Option<GeoIpDatabase>, geosite: Option<GeoSiteDatabase>) -> Self {
-        Self { geoip, geosite }
+        let geoip_meta = geoip
+            .as_ref()
+            .map(|db| crate::geo::DbMeta::from_codes(db.codes(), db.len()))
+            .unwrap_or_default();
+        let geosite_meta = geosite
+            .as_ref()
+            .map(|db| crate::geo::DbMeta::from_codes(db.codes(), db.len()))
+            .unwrap_or_default();
+        Self::with_meta(geoip, geosite, geoip_meta, geosite_meta)
+    }
+
+    pub fn with_meta(
+        geoip: Option<GeoIpDatabase>,
+        geosite: Option<GeoSiteDatabase>,
+        geoip_meta: crate::geo::DbMeta,
+        geosite_meta: crate::geo::DbMeta,
+    ) -> Self {
+        Self {
+            geoip,
+            geosite,
+            geoip_codes: geoip_meta.codes,
+            geosite_codes: geosite_meta.codes,
+            geoip_total: geoip_meta.total_codes,
+            geosite_total: geosite_meta.total_codes,
+        }
     }
 
     pub fn has_geoip_code(&self, code: &str) -> bool {
-        self.geoip
-            .as_ref()
-            .map(|db| db.get(code).is_some())
-            .unwrap_or(false)
+        self.geoip_codes
+            .contains(&code.trim().to_ascii_uppercase())
     }
 
     pub fn has_geosite_code(&self, code: &str) -> bool {
-        self.geosite
-            .as_ref()
-            .map(|db| db.get(code).is_some())
-            .unwrap_or(false)
+        self.geosite_codes
+            .contains(&code.trim().to_ascii_uppercase())
     }
+
+    pub fn geoip_total_codes(&self) -> usize {
+        self.geoip_total
+    }
+
+    pub fn geosite_total_codes(&self) -> usize {
+        self.geosite_total
+    }
+}
+
+/// Codes referenced by `geoip:` / `geosite:` rules, uppercased.
+pub fn geo_codes(rules: &[RouteRule]) -> (HashSet<String>, HashSet<String>) {
+    let mut geoip = HashSet::new();
+    let mut geosite = HashSet::new();
+    for rule in rules {
+        match &rule.matcher {
+            Matcher::GeoIp(code) => {
+                geoip.insert(code.trim().to_ascii_uppercase());
+            }
+            Matcher::GeoSite(code) => {
+                geosite.insert(code.trim().to_ascii_uppercase());
+            }
+            _ => {}
+        }
+    }
+    (geoip, geosite)
 }
 
 /// True when any rule needs a GeoIP / GeoSite database.

@@ -20,7 +20,7 @@ use tokio::sync::{oneshot, Semaphore, Mutex as AsyncMutex};
 use url::Url;
 use v2rayn_core::dns::DohResolver;
 use v2rayn_core::geodata::{GeoIpDatabase, GeoSiteDatabase};
-use v2rayn_core::ruleset::{RulesetCache, RulesetSource};
+use v2rayn_core::ruleset::RulesetCache;
 use v2rayn_core::outbound::proxy_ip::ChainProxy;
 use v2rayn_core::outbound::{
     parse_preferred_ip_list, HttpConnectOutbound, Outbound, PreferredIpEntry, ProxyIpOutbound,
@@ -32,12 +32,15 @@ use v2rayn_core::{
     ProxyOutbound, Socks5Auth, Socks5Server, SubscriptionFormat, TargetAddr,
 };
 
+pub mod geo;
 pub mod http_inbound;
 pub mod routing;
 pub mod tun;
 use http_inbound::HttpProxyServer;
+use geo::DbMeta;
 use routing::{
-    parse_rules, rule_views, uses_geo_rules, GeoRules, RouteAction, RouteRuleView, RoutingOutbound,
+    geo_codes, parse_rules, rule_views, uses_geo_rules, GeoRules, RouteAction, RouteRuleView,
+    RoutingOutbound,
 };
 
 const MAX_LOGS: usize = 400;
@@ -399,7 +402,7 @@ pub struct AppState {
     system_proxy_active: AtomicBool,
     tun_error: Mutex<Option<String>>,
     rulesets: RulesetCache,
-    geo: AsyncMutex<Option<Arc<GeoRules>>>,
+    geo: AsyncMutex<Option<(Arc<GeoRules>, (HashSet<String>, HashSet<String>))>>,
     ruleset_warning: Mutex<Option<String>>,
 }
 
@@ -423,52 +426,125 @@ impl AppState {
         }
     }
 
-    /// Loads GeoIP / GeoSite databases from the cache directory (downloading them on first use).
+    async fn geoip_db(
+        &self,
+        needed: &HashSet<String>,
+    ) -> Result<(GeoIpDatabase, DbMeta, &'static str), String> {
+        let path = self.rulesets.geoip_cache_path();
+        let mut cache_error: Option<String> = None;
+        if path.is_file() {
+            let cached = fs::read(&path)
+                .map_err(|e| format!("read cache {}: {e}", path.display()))
+                .and_then(|bytes| geo::load_geoip_selective(&bytes, needed));
+            match cached {
+                Ok((db, meta)) => return Ok((db, meta, "本地缓存")),
+                Err(e) => cache_error = Some(e),
+            }
+        }
+        let bytes = download_ruleset(
+            &self.rulesets.geoip_urls,
+            self.rulesets.timeout,
+            self.rulesets.max_bytes,
+        )
+        .await
+        .map_err(|download_error| {
+            let cache_state = match cache_error {
+                Some(e) => format!("local cache invalid: {e}"),
+                None => format!("no local cache at {}", path.display()),
+            };
+            format!("{download_error}; {cache_state}")
+        })?;
+        let (db, meta) = geo::load_geoip_selective(&bytes, needed)
+            .map_err(|e| format!("downloaded geoip ruleset is invalid: {e}"))?;
+        if let Err(e) = write_ruleset_cache(&path, &bytes) {
+            tracing::warn!("写入 GeoIP 规则集缓存失败: {e}");
+        }
+        Ok((db, meta, "在线下载"))
+    }
+
+    async fn geosite_db(
+        &self,
+        needed: &HashSet<String>,
+    ) -> Result<(GeoSiteDatabase, DbMeta, &'static str), String> {
+        let path = self.rulesets.geosite_cache_path();
+        let mut cache_error: Option<String> = None;
+        if path.is_file() {
+            let cached = fs::read(&path)
+                .map_err(|e| format!("read cache {}: {e}", path.display()))
+                .and_then(|bytes| geo::load_geosite_selective(&bytes, needed));
+            match cached {
+                Ok((db, meta)) => return Ok((db, meta, "本地缓存")),
+                Err(e) => cache_error = Some(e),
+            }
+        }
+        let bytes = download_ruleset(
+            &self.rulesets.geosite_urls,
+            self.rulesets.timeout,
+            self.rulesets.max_bytes,
+        )
+        .await
+        .map_err(|download_error| {
+            let cache_state = match cache_error {
+                Some(e) => format!("local cache invalid: {e}"),
+                None => format!("no local cache at {}", path.display()),
+            };
+            format!("{download_error}; {cache_state}")
+        })?;
+        let (db, meta) = geo::load_geosite_selective(&bytes, needed)
+            .map_err(|e| format!("downloaded geosite ruleset is invalid: {e}"))?;
+        if let Err(e) = write_ruleset_cache(&path, &bytes) {
+            tracing::warn!("写入 GeoSite 规则集缓存失败: {e}");
+        }
+        Ok((db, meta, "在线下载"))
+    }
+
+    /// Loads the GeoIP / GeoSite codes referenced by the active rules from the cache directory
+    /// (downloading the files on first use). Only the needed codes are parsed into memory.
     /// Partial failures are tolerated: whichever database loaded is used, the rest is skipped
     /// with a warning stored for the UI. Returns `None` when neither database is usable.
-    async fn geo_rules(&self) -> Option<Arc<GeoRules>> {
+    async fn geo_rules(&self, needed: &(HashSet<String>, HashSet<String>)) -> Option<Arc<GeoRules>> {
         {
             let guard = self.geo.lock().await;
-            if let Some(geo) = guard.as_ref() {
-                return Some(geo.clone());
+            if let Some((geo, key)) = guard.as_ref() {
+                if key == needed {
+                    return Some(geo.clone());
+                }
             }
         }
         let mut warnings: Vec<String> = Vec::new();
-        let geoip = match self.rulesets.load_geoip().await {
-            Ok(load) => {
-                if let Some(w) = load.warning {
-                    warnings.push(w);
-                }
+        let mut geoip_db: Option<GeoIpDatabase> = None;
+        let mut geoip_meta = DbMeta::default();
+        match self.geoip_db(&needed.0).await {
+            Ok((db, meta, source)) => {
                 tracing::info!(
-                    "GeoIP 规则集已加载（{} 个代码，来源：{}）",
-                    load.data.len(),
-                    if load.source == RulesetSource::Cache { "本地缓存" } else { "在线下载" }
+                    "GeoIP 规则集已加载（共 {} 个代码，按规则载入 {} 个，来源：{source}）",
+                    meta.total_codes,
+                    db.len()
                 );
-                Some(load.data)
+                geoip_meta = meta;
+                geoip_db = Some(db);
             }
             Err(e) => {
                 warnings.push(format!("GeoIP 规则集不可用（geoip: 规则不生效）: {e}"));
-                None
             }
-        };
-        let geosite = match self.rulesets.load_geosite().await {
-            Ok(load) => {
-                if let Some(w) = load.warning {
-                    warnings.push(w);
-                }
+        }
+        let mut geosite_db: Option<GeoSiteDatabase> = None;
+        let mut geosite_meta = DbMeta::default();
+        match self.geosite_db(&needed.1).await {
+            Ok((db, meta, source)) => {
                 tracing::info!(
-                    "GeoSite 规则集已加载（{} 个代码，来源：{}）",
-                    load.data.len(),
-                    if load.source == RulesetSource::Cache { "本地缓存" } else { "在线下载" }
+                    "GeoSite 规则集已加载（共 {} 个代码，按规则载入 {} 个，来源：{source}）",
+                    meta.total_codes,
+                    db.len()
                 );
-                Some(load.data)
+                geosite_meta = meta;
+                geosite_db = Some(db);
             }
             Err(e) => {
                 warnings.push(format!("GeoSite 规则集不可用（geosite: 规则不生效）: {e}"));
-                None
             }
-        };
-        if geoip.is_none() && geosite.is_none() {
+        }
+        if geoip_db.is_none() && geosite_db.is_none() {
             let msg = warnings.join("；");
             tracing::warn!("{msg}");
             *self.ruleset_warning.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
@@ -476,8 +552,13 @@ impl AppState {
         }
         *self.ruleset_warning.lock().unwrap_or_else(|e| e.into_inner()) =
             if warnings.is_empty() { None } else { Some(warnings.join("；")) };
-        let rules = Arc::new(GeoRules::new(geoip, geosite));
-        *self.geo.lock().await = Some(rules.clone());
+        let rules = Arc::new(GeoRules::with_meta(
+            geoip_db,
+            geosite_db,
+            geoip_meta,
+            geosite_meta,
+        ));
+        *self.geo.lock().await = Some((rules.clone(), needed.clone()));
         Some(rules)
     }
 
@@ -499,10 +580,10 @@ impl AppState {
             ..RulesetStatus::default()
         };
         if let Ok(guard) = self.geo.try_lock() {
-            if let Some(geo) = guard.as_ref() {
+            if let Some((geo, _)) = guard.as_ref() {
                 status.loaded = true;
-                status.geoip_codes = geo.geoip.as_ref().map(|db| db.len()).unwrap_or(0);
-                status.geosite_codes = geo.geosite.as_ref().map(|db| db.len()).unwrap_or(0);
+                status.geoip_codes = geo.geoip_total_codes();
+                status.geosite_codes = geo.geosite_total_codes();
                 status.geoip_cn = geo.has_geoip_code("cn");
                 status.geosite_cn = geo.has_geosite_code("cn");
                 status.geosite_gfw = geo.has_geosite_code("gfw");
@@ -1465,6 +1546,65 @@ fn point_config_at_relay(config: &mut ProxyConfig, relay_port: u16) {
 
 /// Builds the full outbound for a node: preferred IP override → front chain relay (or DoH
 /// resolution) → ProxyOutbound → Trojan fallback → ProxyIP fallback.
+/// Downloads a ruleset from the first working URL (core default sources), enforcing the
+/// configured timeout and size limit. Returns the raw bytes without parsing them.
+async fn download_ruleset(
+    urls: &[String],
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if urls.is_empty() {
+        return Err("no ruleset download URLs configured".to_string());
+    }
+    let urls = urls.to_vec();
+    tokio::task::spawn_blocking(move || {
+        let agent = ureq::AgentBuilder::new()
+            .timeout(timeout)
+            .user_agent("v2rayN-Rust")
+            .build();
+        let mut errors = Vec::new();
+        for url in &urls {
+            match agent.get(url).call() {
+                Ok(resp) => {
+                    let mut bytes = Vec::new();
+                    match resp
+                        .into_reader()
+                        .take(max_bytes as u64 + 1)
+                        .read_to_end(&mut bytes)
+                    {
+                        Ok(_) if bytes.is_empty() => errors.push(format!("{url}: empty response")),
+                        Ok(_) if bytes.len() > max_bytes => {
+                            errors.push(format!("{url}: response exceeds {max_bytes} bytes"))
+                        }
+                        Ok(_) => return Ok(bytes),
+                        Err(e) => errors.push(format!("{url}: {e}")),
+                    }
+                }
+                Err(e) => errors.push(format!("{url}: {e}")),
+            }
+        }
+        Err(format!(
+            "all ruleset download URLs failed: {}",
+            errors.join("; ")
+        ))
+    })
+    .await
+    .map_err(|e| format!("ruleset download task failed: {e}"))?
+}
+
+fn write_ruleset_cache(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create cache dir {}: {e}", parent.display()))?;
+        }
+    }
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, bytes).map_err(|e| format!("write cache {}: {e}", tmp.display()))?;
+    fs::rename(&tmp, path).map_err(|e| format!("replace cache {}: {e}", path.display()))?;
+    Ok(())
+}
+
 async fn geo_for_settings(state: &AppState, settings: &Settings) -> Option<Arc<GeoRules>> {
     if !settings.routing_enabled || settings.routing_mode == ROUTING_MODE_GLOBAL {
         return None;
@@ -1473,7 +1613,7 @@ async fn geo_for_settings(state: &AppState, settings: &Settings) -> Option<Arc<G
     if !uses_geo_rules(&rules) {
         return None;
     }
-    state.geo_rules().await
+    state.geo_rules(&geo_codes(&rules)).await
 }
 
 async fn prepare_node_outbound(
@@ -2491,45 +2631,126 @@ fn set_autostart(app: tauri::AppHandle, enabled: bool) -> Result<bool, String> {
 #[tauri::command]
 async fn update_rulesets(state: State<'_, AppState>) -> Result<Snapshot, String> {
     tracing::info!("正在更新 GeoIP / GeoSite 规则集…");
-    let geoip_result = state.rulesets.refresh_geoip().await;
-    let geosite_result = state.rulesets.refresh_geosite().await;
+    let needed = {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        parse_rules(&store.settings.routing_rules)
+            .map(|rules| geo_codes(&rules))
+            .unwrap_or_default()
+    };
     let mut warnings: Vec<String> = Vec::new();
-    let geoip = match geoip_result {
-        Ok(load) => {
-            if let Some(w) = load.warning {
-                warnings.push(w);
+    let mut geoip: Option<(GeoIpDatabase, DbMeta)> = None;
+    let mut geosite: Option<(GeoSiteDatabase, DbMeta)> = None;
+
+    match download_ruleset(
+        &state.rulesets.geoip_urls,
+        state.rulesets.timeout,
+        state.rulesets.max_bytes,
+    )
+    .await
+    {
+        Ok(bytes) => match geo::load_geoip_selective(&bytes, &needed.0) {
+            Ok((db, meta)) => {
+                let path = state.rulesets.geoip_cache_path();
+                if let Err(e) = write_ruleset_cache(&path, &bytes) {
+                    warnings.push(format!("写入 GeoIP 规则集缓存失败: {e}"));
+                }
+                tracing::info!(
+                    "GeoIP 规则集已更新（共 {} 个代码，按规则载入 {} 个，来源：在线下载）",
+                    meta.total_codes,
+                    db.len()
+                );
+                geoip = Some((db, meta));
             }
-            tracing::info!(
-                "GeoIP 规则集已更新（{} 个代码，来源：{}）",
-                load.data.len(),
-                if load.source == RulesetSource::Cache { "本地缓存回退" } else { "在线下载" }
-            );
-            Some(load.data)
-        }
-        Err(e) => {
-            warnings.push(format!("GeoIP 规则集更新失败: {e}"));
-            None
-        }
-    };
-    let geosite = match geosite_result {
-        Ok(load) => {
-            if let Some(w) = load.warning {
-                warnings.push(w);
+            Err(e) => warnings.push(format!("GeoIP 规则集更新失败: {e}")),
+        },
+        Err(download_error) => {
+            let path = state.rulesets.geoip_cache_path();
+            let cached = fs::read(&path)
+                .map_err(|e| format!("read cache {}: {e}", path.display()))
+                .and_then(|bytes| geo::load_geoip_selective(&bytes, &needed.0));
+            match cached {
+                Ok((db, meta)) => {
+                    warnings.push(format!(
+                        "geoip 下载失败，使用本地缓存 {}: {download_error}",
+                        path.display()
+                    ));
+                    tracing::info!(
+                        "GeoIP 规则集已更新（共 {} 个代码，按规则载入 {} 个，来源：本地缓存回退）",
+                        meta.total_codes,
+                        db.len()
+                    );
+                    geoip = Some((db, meta));
+                }
+                Err(cache_error) => warnings.push(format!(
+                    "GeoIP 规则集更新失败: {download_error}; 缓存回退失败: {cache_error}"
+                )),
             }
-            tracing::info!(
-                "GeoSite 规则集已更新（{} 个代码，来源：{}）",
-                load.data.len(),
-                if load.source == RulesetSource::Cache { "本地缓存回退" } else { "在线下载" }
-            );
-            Some(load.data)
         }
-        Err(e) => {
-            warnings.push(format!("GeoSite 规则集更新失败: {e}"));
-            None
+    }
+
+    match download_ruleset(
+        &state.rulesets.geosite_urls,
+        state.rulesets.timeout,
+        state.rulesets.max_bytes,
+    )
+    .await
+    {
+        Ok(bytes) => match geo::load_geosite_selective(&bytes, &needed.1) {
+            Ok((db, meta)) => {
+                let path = state.rulesets.geosite_cache_path();
+                if let Err(e) = write_ruleset_cache(&path, &bytes) {
+                    warnings.push(format!("写入 GeoSite 规则集缓存失败: {e}"));
+                }
+                tracing::info!(
+                    "GeoSite 规则集已更新（共 {} 个代码，按规则载入 {} 个，来源：在线下载）",
+                    meta.total_codes,
+                    db.len()
+                );
+                geosite = Some((db, meta));
+            }
+            Err(e) => warnings.push(format!("GeoSite 规则集更新失败: {e}")),
+        },
+        Err(download_error) => {
+            let path = state.rulesets.geosite_cache_path();
+            let cached = fs::read(&path)
+                .map_err(|e| format!("read cache {}: {e}", path.display()))
+                .and_then(|bytes| geo::load_geosite_selective(&bytes, &needed.1));
+            match cached {
+                Ok((db, meta)) => {
+                    warnings.push(format!(
+                        "geosite 下载失败，使用本地缓存 {}: {download_error}",
+                        path.display()
+                    ));
+                    tracing::info!(
+                        "GeoSite 规则集已更新（共 {} 个代码，按规则载入 {} 个，来源：本地缓存回退）",
+                        meta.total_codes,
+                        db.len()
+                    );
+                    geosite = Some((db, meta));
+                }
+                Err(cache_error) => warnings.push(format!(
+                    "GeoSite 规则集更新失败: {download_error}; 缓存回退失败: {cache_error}"
+                )),
+            }
         }
-    };
+    }
+
     if geoip.is_some() || geosite.is_some() {
-        *state.geo.lock().await = Some(Arc::new(GeoRules::new(geoip, geosite)));
+        let (geoip_db, geoip_meta) = match geoip {
+            Some((db, meta)) => (Some(db), meta),
+            None => (None, DbMeta::default()),
+        };
+        let (geosite_db, geosite_meta) = match geosite {
+            Some((db, meta)) => (Some(db), meta),
+            None => (None, DbMeta::default()),
+        };
+        let rules = Arc::new(GeoRules::with_meta(
+            geoip_db,
+            geosite_db,
+            geoip_meta,
+            geosite_meta,
+        ));
+        *state.geo.lock().await = Some((rules, needed));
     }
     *state.ruleset_warning.lock().unwrap_or_else(|e| e.into_inner()) =
         if warnings.is_empty() { None } else { Some(warnings.join("；")) };
