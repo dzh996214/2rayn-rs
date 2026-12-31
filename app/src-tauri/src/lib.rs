@@ -34,7 +34,7 @@ pub mod http_inbound;
 pub mod routing;
 pub mod tun;
 use http_inbound::HttpProxyServer;
-use routing::{parse_rules, rule_views, RouteRuleView, RoutingOutbound};
+use routing::{parse_rules, rule_views, RouteAction, RouteRuleView, RoutingOutbound};
 
 const MAX_LOGS: usize = 400;
 const DEFAULT_LISTEN_PORT: u16 = 10808;
@@ -156,6 +156,8 @@ pub struct Settings {
     pub routing_enabled: bool,
     #[serde(default = "default_routing_rules")]
     pub routing_rules: String,
+    #[serde(default = "default_routing_mode")]
+    pub routing_mode: String,
     #[serde(default)]
     pub tun_enabled: bool,
 }
@@ -168,6 +170,14 @@ fn default_routing_enabled() -> bool {
 
 fn default_routing_rules() -> String {
     DEFAULT_ROUTING_RULES.to_string()
+}
+
+const ROUTING_MODE_BYPASS: &str = "bypass";
+const ROUTING_MODE_BLACKLIST: &str = "blacklist";
+const ROUTING_MODE_GLOBAL: &str = "global";
+
+fn default_routing_mode() -> String {
+    ROUTING_MODE_BYPASS.to_string()
 }
 
 impl Default for Settings {
@@ -189,6 +199,7 @@ impl Default for Settings {
             preferred_ips: String::new(),
             routing_enabled: default_routing_enabled(),
             routing_rules: default_routing_rules(),
+            routing_mode: default_routing_mode(),
             tun_enabled: false,
         }
     }
@@ -1437,12 +1448,27 @@ async fn prepare_node_outbound(
             });
         }
     }
-    if settings.routing_enabled {
+    let routing_mode = if settings.routing_mode == ROUTING_MODE_BLACKLIST {
+        ROUTING_MODE_BLACKLIST
+    } else if settings.routing_mode == ROUTING_MODE_GLOBAL {
+        ROUTING_MODE_GLOBAL
+    } else {
+        ROUTING_MODE_BYPASS
+    };
+    if settings.routing_enabled && routing_mode != ROUTING_MODE_GLOBAL {
         let rules = parse_rules(&settings.routing_rules)?;
-        if !rules.is_empty() {
-            tracing::info!("已启用路由规则（{} 条）", rules.len());
-        }
-        primary = Arc::new(RoutingOutbound::new(rules, primary));
+        let default_action = if routing_mode == ROUTING_MODE_BLACKLIST {
+            RouteAction::Direct
+        } else {
+            RouteAction::Proxy
+        };
+        tracing::info!(
+            "已启用路由规则（{} 条，模式：{}，未命中走{}）",
+            rules.len(),
+            if routing_mode == ROUTING_MODE_BLACKLIST { "黑名单" } else { "绕过大陆" },
+            if default_action == RouteAction::Direct { "直连" } else { "代理" }
+        );
+        primary = Arc::new(RoutingOutbound::new_with_default(rules, primary, default_action));
     }
     Ok(PreparedOutbound {
         outbound: primary,
@@ -1734,7 +1760,7 @@ async fn do_connect(
     if let Some(http_text) = &http_addr {
         tracing::info!("本地 HTTP 代理入站监听 {http_text}");
     }
-    if use_system_proxy {
+    if use_system_proxy && cfg!(target_os = "windows") {
         let http_host_port = http_addr
             .as_deref()
             .map(|s| s.strip_prefix("http://").unwrap_or(s));
@@ -1815,6 +1841,250 @@ async fn import_subscription(
     let result = apply_import(&state, nodes, errors);
     tracing::info!("{}", result.message);
     Ok(result)
+}
+
+fn read_system_clipboard() -> Result<String, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let candidates: [(&str, &[&str]); 3] = [
+            ("xclip", &["-selection", "clipboard", "-o"]),
+            ("xsel", &["--clipboard", "--output"]),
+            ("wl-paste", &["--no-newline"]),
+        ];
+        for (cmd, args) in candidates {
+            if let Ok(out) = std::process::Command::new(cmd).args(args).output() {
+                if out.status.success() {
+                    return Ok(String::from_utf8_lossy(&out.stdout).to_string());
+                }
+            }
+        }
+        Err("读取系统剪贴板失败：需要安装 xclip、xsel 或 wl-paste 之一".to_string())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let out = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Clipboard -Raw",
+            ])
+            .output()
+            .map_err(|e| format!("读取系统剪贴板失败: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "读取系统剪贴板失败: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("pbpaste")
+            .output()
+            .map_err(|e| format!("读取系统剪贴板失败: {e}"))?;
+        if !out.status.success() {
+            return Err("读取系统剪贴板失败".to_string());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        Err("移动端暂不支持读取系统剪贴板，请在「手动添加」中粘贴链接".to_string())
+    }
+}
+
+#[tauri::command]
+fn import_clipboard(state: State<'_, AppState>) -> Result<ImportResult, String> {
+    let text = read_system_clipboard()?;
+    if text.trim().is_empty() {
+        return Err("剪贴板为空".to_string());
+    }
+    let (nodes, errors) = parse_import_text(&text, Some("clipboard".to_string()));
+    let result = apply_import(&state, nodes, errors);
+    if result.added > 0 {
+        tracing::info!("从剪贴板导入：{}", result.message);
+    } else {
+        tracing::warn!("从剪贴板导入：{}", result.message);
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+async fn update_subscription(
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<ImportResult, String> {
+    let url = url.trim().to_string();
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err("订阅地址需以 http:// 或 https:// 开头".to_string());
+    }
+    tracing::info!("正在更新订阅: {url}");
+    let fetch_url = url.clone();
+    let body = tokio::task::spawn_blocking(move || fetch_subscription(&fetch_url))
+        .await
+        .map_err(|e| format!("订阅任务失败: {e}"))??;
+    let (nodes, errors) = parse_import_text(&body, Some(url.clone()));
+    if nodes.is_empty() {
+        let detail = errors
+            .first()
+            .map(|e| format!("（{e}）"))
+            .unwrap_or_default();
+        let message = format!("订阅内容中没有解析到可用节点{detail}");
+        tracing::warn!("{message}");
+        return Err(message);
+    }
+    let new_links: HashSet<String> = nodes.iter().map(|n| n.link.clone()).collect();
+    let removed_ids: Vec<String> = {
+        let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        let stale: Vec<String> = store
+            .nodes
+            .iter()
+            .filter(|n| {
+                n.source.as_deref() == Some(url.as_str()) && !new_links.contains(&n.link)
+            })
+            .map(|n| n.id.clone())
+            .collect();
+        store
+            .nodes
+            .retain(|n| !(n.source.as_deref() == Some(url.as_str()) && !new_links.contains(&n.link)));
+        if store
+            .selected_id
+            .as_ref()
+            .map(|id| stale.contains(id))
+            .unwrap_or(false)
+        {
+            store.selected_id = store
+                .nodes
+                .iter()
+                .find(|n| n.supported)
+                .or_else(|| store.nodes.first())
+                .map(|n| n.id.clone());
+        }
+        stale
+    };
+    if !removed_ids.is_empty() {
+        let active_removed = {
+            let guard = state.conn.lock().await;
+            guard
+                .as_ref()
+                .map(|active| removed_ids.contains(&active.node_id))
+                .unwrap_or(false)
+        };
+        if active_removed {
+            stop_conn(&state).await;
+            tracing::info!("已断开连接（活动节点已从订阅移除）");
+        }
+        let mut latency = state.latency.lock().unwrap_or_else(|e| e.into_inner());
+        for id in &removed_ids {
+            latency.remove(id);
+        }
+    }
+    let removed = removed_ids.len();
+    let mut result = apply_import(&state, nodes, errors);
+    let suffix = if removed > 0 {
+        format!("，移除 {removed} 个失效节点")
+    } else {
+        String::new()
+    };
+    result.message = format!("订阅已更新：{}{suffix}", result.message);
+    tracing::info!("{}", result.message);
+    Ok(result)
+}
+
+#[tauri::command]
+async fn remove_subscription(
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<Snapshot, String> {
+    let removed_ids: Vec<String> = {
+        let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        let ids: Vec<String> = store
+            .nodes
+            .iter()
+            .filter(|n| n.source.as_deref() == Some(url.as_str()))
+            .map(|n| n.id.clone())
+            .collect();
+        store.nodes.retain(|n| n.source.as_deref() != Some(url.as_str()));
+        if store
+            .selected_id
+            .as_ref()
+            .map(|id| ids.contains(id))
+            .unwrap_or(false)
+        {
+            store.selected_id = store
+                .nodes
+                .iter()
+                .find(|n| n.supported)
+                .or_else(|| store.nodes.first())
+                .map(|n| n.id.clone());
+        }
+        ids
+    };
+    let active_removed = {
+        let guard = state.conn.lock().await;
+        guard
+            .as_ref()
+            .map(|active| removed_ids.contains(&active.node_id))
+            .unwrap_or(false)
+    };
+    if active_removed {
+        stop_conn(&state).await;
+        tracing::info!("已断开连接（订阅分组已删除）");
+    }
+    {
+        let mut latency = state.latency.lock().unwrap_or_else(|e| e.into_inner());
+        for id in &removed_ids {
+            latency.remove(id);
+        }
+    }
+    state.save();
+    tracing::info!("已删除订阅分组 {url}（{} 个节点）", removed_ids.len());
+    Ok(build_snapshot(&state).await)
+}
+
+#[tauri::command]
+async fn remove_nodes(state: State<'_, AppState>, ids: Vec<String>) -> Result<Snapshot, String> {
+    if ids.is_empty() {
+        return Ok(build_snapshot(&state).await);
+    }
+    let active_removed = {
+        let guard = state.conn.lock().await;
+        guard
+            .as_ref()
+            .map(|active| ids.contains(&active.node_id))
+            .unwrap_or(false)
+    };
+    if active_removed {
+        stop_conn(&state).await;
+        tracing::info!("已断开连接（活动节点被删除）");
+    }
+    {
+        let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        store.nodes.retain(|n| !ids.contains(&n.id));
+        if store
+            .selected_id
+            .as_ref()
+            .map(|id| ids.contains(id))
+            .unwrap_or(false)
+        {
+            store.selected_id = store
+                .nodes
+                .iter()
+                .find(|n| n.supported)
+                .or_else(|| store.nodes.first())
+                .map(|n| n.id.clone());
+        }
+    }
+    {
+        let mut latency = state.latency.lock().unwrap_or_else(|e| e.into_inner());
+        for id in &ids {
+            latency.remove(id);
+        }
+    }
+    state.save();
+    tracing::info!("已删除 {} 个节点", ids.len());
+    Ok(build_snapshot(&state).await)
 }
 
 #[tauri::command]
@@ -1924,6 +2194,12 @@ async fn update_settings(
     settings.preferred_ips = settings.preferred_ips.trim().to_string();
     settings.routing_rules = settings.routing_rules.trim().to_string();
     parse_rules(&settings.routing_rules)?;
+    settings.routing_mode = match settings.routing_mode.trim() {
+        ROUTING_MODE_BLACKLIST => ROUTING_MODE_BLACKLIST.to_string(),
+        ROUTING_MODE_GLOBAL => ROUTING_MODE_GLOBAL.to_string(),
+        "" | ROUTING_MODE_BYPASS => ROUTING_MODE_BYPASS.to_string(),
+        other => return Err(format!("未知的路由模式: {other}（支持 bypass / blacklist / global）")),
+    };
     {
         let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
         store.settings = settings;
@@ -2281,6 +2557,10 @@ pub fn run() {
             get_snapshot,
             import_links,
             import_subscription,
+            import_clipboard,
+            update_subscription,
+            remove_subscription,
+            remove_nodes,
             remove_node,
             select_node,
             connect,
@@ -2576,6 +2856,7 @@ proxies:
         assert!(store.settings.routing_enabled);
         assert!(store.settings.routing_rules.contains("ip:192.168.0.0/16,direct"));
         assert!(store.settings.routing_rules.contains("domain:cn,direct"));
+        assert_eq!(store.settings.routing_mode, "bypass");
         assert!(!store.settings.tun_enabled);
     }
 

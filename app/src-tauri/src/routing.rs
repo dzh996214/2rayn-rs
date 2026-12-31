@@ -231,14 +231,19 @@ fn rule_matches(rule: &RouteRule, target: &TargetAddr) -> bool {
     }
 }
 
-/// Returns the action of the first matching rule, or `Proxy` when nothing matches.
-pub fn match_action(rules: &[RouteRule], target: &TargetAddr) -> RouteAction {
+/// Returns the action of the first matching rule, or `None` when nothing matches.
+pub fn rule_action(rules: &[RouteRule], target: &TargetAddr) -> Option<RouteAction> {
     for rule in rules {
         if rule_matches(rule, target) {
-            return rule.action;
+            return Some(rule.action);
         }
     }
-    RouteAction::Proxy
+    None
+}
+
+/// Returns the action of the first matching rule, or `Proxy` when nothing matches.
+pub fn match_action(rules: &[RouteRule], target: &TargetAddr) -> RouteAction {
+    rule_action(rules, target).unwrap_or(RouteAction::Proxy)
 }
 
 /// Outbound wrapper that routes each connection by target host (domain / IP / CIDR):
@@ -247,14 +252,26 @@ pub struct RoutingOutbound {
     rules: Vec<RouteRule>,
     proxy: Arc<dyn Outbound>,
     direct: DirectOutbound,
+    default_action: RouteAction,
 }
 
 impl RoutingOutbound {
     pub fn new(rules: Vec<RouteRule>, proxy: Arc<dyn Outbound>) -> Self {
+        Self::new_with_default(rules, proxy, RouteAction::Proxy)
+    }
+
+    /// `default_action` applies when no rule matches: `Proxy` for bypass/whitelist modes,
+    /// `Direct` for blacklist mode (listed targets go to the proxy / block rules).
+    pub fn new_with_default(
+        rules: Vec<RouteRule>,
+        proxy: Arc<dyn Outbound>,
+        default_action: RouteAction,
+    ) -> Self {
         Self {
             rules,
             proxy,
             direct: DirectOutbound::default(),
+            default_action,
         }
     }
 }
@@ -262,7 +279,7 @@ impl RoutingOutbound {
 #[async_trait::async_trait]
 impl Outbound for RoutingOutbound {
     async fn connect_tcp(&self, target: &TargetAddr) -> CoreResult<BoxedTransport> {
-        match match_action(&self.rules, target) {
+        match rule_action(&self.rules, target).unwrap_or(self.default_action) {
             RouteAction::Direct => {
                 tracing::debug!("路由: {target} → 直连");
                 self.direct.connect_tcp(target).await
@@ -276,7 +293,7 @@ impl Outbound for RoutingOutbound {
     }
 
     async fn dns_query(&self, server: &TargetAddr, query: &[u8]) -> CoreResult<Bytes> {
-        match match_action(&self.rules, server) {
+        match rule_action(&self.rules, server).unwrap_or(self.default_action) {
             RouteAction::Direct => self.direct.dns_query(server, query).await,
             RouteAction::Block => Err(CoreError::Protocol(format!(
                 "已按路由规则阻止 DNS 查询: {server}"
@@ -452,4 +469,16 @@ sub.test.org proxy
             ]
         );
     }
+    #[test]
+    fn default_action_can_be_direct_for_blacklist_mode() {
+        let rules = parse_rules("domain:google.com,proxy\nkeyword:ads,block").unwrap();
+        let target_proxy = target("www.google.com", 443);
+        let target_ads = target("cdn-ads.net", 443);
+        let target_other = target("example.cn", 443);
+        assert_eq!(rule_action(&rules, &target_proxy), Some(RouteAction::Proxy));
+        assert_eq!(rule_action(&rules, &target_ads), Some(RouteAction::Block));
+        assert_eq!(rule_action(&rules, &target_other), None);
+        assert_eq!(match_action(&rules, &target_other), RouteAction::Proxy);
+    }
+
 }

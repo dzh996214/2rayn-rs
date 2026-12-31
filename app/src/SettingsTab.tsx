@@ -557,7 +557,7 @@ export default function SettingsTab({
           <p className="hint">
             v2rayN Rust 客户端：VLESS / Trojan / Shadowsocks 经 v2rayn-core 出站（WebSocket / XHTTP / gRPC、
             ECH、订阅支持 Base64 / Clash / Surge / sing-box / Shadowrocket），本地提供 SOCKS5 与 HTTP 代理入站。
-            TUN 模式（Windows Wintun / Android VpnService / iOS NetworkExtension）将在后续版本加入。
+            TUN 模式：Windows（Wintun）、Linux（/dev/net/tun，需 root）、Android（VpnService）已支持；iOS 需 NetworkExtension 签名扩展。
           </p>
         </div>
       </div>

@@ -59,6 +59,7 @@ export interface Settings {
   preferred_ips: string;
   routing_enabled: boolean;
   routing_rules: string;
+  routing_mode: string;
   tun_enabled: boolean;
 }
 
@@ -105,6 +106,10 @@ export const api = {
   importLinks: (text: string, source?: string) =>
     invoke<ImportResult>("import_links", { text, source: source ?? null }),
   importSubscription: (url: string) => invoke<ImportResult>("import_subscription", { url }),
+  importClipboard: () => invoke<ImportResult>("import_clipboard"),
+  updateSubscription: (url: string) => invoke<ImportResult>("update_subscription", { url }),
+  removeSubscription: (url: string) => invoke<Snapshot>("remove_subscription", { url }),
+  removeNodes: (ids: string[]) => invoke<Snapshot>("remove_nodes", { ids }),
   removeNode: (id: string) => invoke<Snapshot>("remove_node", { id }),
   selectNode: (id: string | null) => invoke<Snapshot>("select_node", { id }),
   connect: (id?: string, port?: number) =>

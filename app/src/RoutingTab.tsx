@@ -1,5 +1,14 @@
 import { useEffect, useMemo, useState } from "react";
 import { api, errorText, Notice, RouteRuleView, Snapshot } from "./api";
+import {
+  normalizeRoutingMode,
+  ROUTING_MODE_DESC,
+  ROUTING_MODE_LABEL,
+  ROUTING_PRESET_ADS,
+  ROUTING_PRESET_BLACKLIST,
+  ROUTING_PRESET_BYPASS,
+  ROUTING_PRESET_CN,
+} from "./presets";
 
 interface Props {
   snap: Snapshot | null;
@@ -15,53 +24,6 @@ keyword:ads,block
 ip:10.0.0.0/8,direct
 192.168.1.5,block`;
 
-const PRESET_LAN = `# 局域网与回环直连
-ip:127.0.0.0/8,direct
-ip:10.0.0.0/8,direct
-ip:172.16.0.0/12,direct
-ip:192.168.0.0/16,direct
-ip:169.254.0.0/16,direct`;
-
-const PRESET_CN = `# 国内常见域名直连（绕过大陆）
-domain:cn,direct
-domain:baidu.com,direct
-domain:qq.com,direct
-domain:weixin.qq.com,direct
-domain:tencent.com,direct
-domain:taobao.com,direct
-domain:tmall.com,direct
-domain:alipay.com,direct
-domain:alicdn.com,direct
-domain:aliyun.com,direct
-domain:aliyuncs.com,direct
-domain:jd.com,direct
-domain:163.com,direct
-domain:126.com,direct
-domain:bilibili.com,direct
-domain:hdslb.com,direct
-domain:zhihu.com,direct
-domain:weibo.com,direct
-domain:sina.com.cn,direct
-domain:sohu.com,direct
-domain:douyin.com,direct
-domain:bytedance.com,direct
-domain:toutiao.com,direct
-domain:iqiyi.com,direct
-domain:youku.com,direct
-domain:meituan.com,direct
-domain:xiaomi.com,direct
-domain:huawei.com,direct
-domain:12306.cn,direct
-domain:gov.cn,direct
-domain:edu.cn,direct`;
-
-const PRESET_ADS = `# 常见广告域名拦截
-keyword:doubleclick,block
-keyword:googlesyndication,block
-keyword:googleadservices,block
-keyword:ads,block
-domain:adservice.google.com,block`;
-
 const ACTION_LABEL: Record<string, string> = {
   direct: "直连",
   proxy: "代理",
@@ -71,10 +33,11 @@ const ACTION_LABEL: Record<string, string> = {
 export default function RoutingTab({ snap, setSnap, setNotice }: Props) {
   const saved = snap?.settings;
   const savedKey = useMemo(
-    () => (saved ? JSON.stringify([saved.routing_enabled, saved.routing_rules]) : ""),
+    () => (saved ? JSON.stringify([saved.routing_enabled, saved.routing_rules, saved.routing_mode]) : ""),
     [saved],
   );
   const [enabled, setEnabled] = useState(saved?.routing_enabled ?? false);
+  const [mode, setMode] = useState(normalizeRoutingMode(saved?.routing_mode));
   const [rules, setRules] = useState(saved?.routing_rules ?? "");
   const [preview, setPreview] = useState<RouteRuleView[] | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
@@ -83,11 +46,12 @@ export default function RoutingTab({ snap, setSnap, setNotice }: Props) {
   useEffect(() => {
     if (saved) {
       setEnabled(saved.routing_enabled);
+      setMode(normalizeRoutingMode(saved.routing_mode));
       setRules(saved.routing_rules);
     }
   }, [savedKey]);
 
-  const dirty = JSON.stringify([enabled, rules]) !== savedKey;
+  const dirty = JSON.stringify([enabled, rules, mode]) !== savedKey;
   const parsed = preview ?? snap?.routing_rules_parsed ?? [];
   const parseError = previewError ?? (preview ? null : snap?.routing_error ?? null);
 
@@ -112,6 +76,7 @@ export default function RoutingTab({ snap, setSnap, setNotice }: Props) {
         ...snap.settings,
         routing_enabled: enabled,
         routing_rules: rules,
+        routing_mode: mode,
       });
       setSnap(next);
       setPreview(null);
@@ -139,7 +104,9 @@ export default function RoutingTab({ snap, setSnap, setNotice }: Props) {
         <div className="card settings-card routing-card">
           <div className="card-head">
             <h2>路由规则</h2>
-            <span className={`badge ${enabled ? "tls" : "ws"}`}>{enabled ? "已启用" : "未启用"}</span>
+            <span className={`badge ${enabled ? "tls" : "ws"}`}>
+              {mode === "global" ? "全局" : enabled ? `已启用 · ${ROUTING_MODE_LABEL[mode]}` : "未启用"}
+            </span>
           </div>
           <div className="form-row inline">
             <div>
@@ -157,6 +124,25 @@ export default function RoutingTab({ snap, setSnap, setNotice }: Props) {
             >
               <span className="knob" />
             </button>
+          </div>
+          <div className="form-row">
+            <label htmlFor="routing-mode">路由模式</label>
+            <select
+              id="routing-mode"
+              className="text-input"
+              value={mode}
+              onChange={(e) => {
+                const next = normalizeRoutingMode(e.target.value);
+                setMode(next);
+                if (next !== "global") setEnabled(true);
+                setPreview(null);
+              }}
+            >
+              <option value="bypass">绕过大陆（白名单：未命中走代理）</option>
+              <option value="blacklist">黑名单（未命中走直连）</option>
+              <option value="global">全局（全部走代理，不应用规则）</option>
+            </select>
+            <p className="hint">{ROUTING_MODE_DESC[mode]}</p>
           </div>
           <div className="form-row">
             <label htmlFor="routing-rules">规则</label>
@@ -177,14 +163,17 @@ export default function RoutingTab({ snap, setSnap, setNotice }: Props) {
             <button className="ghost-btn" onClick={() => void doPreview()}>
               校验 / 预览
             </button>
-            <button className="ghost-btn" onClick={() => appendPreset(PRESET_LAN)}>
-              追加：局域网直连
+            <button className="ghost-btn" onClick={() => appendPreset(ROUTING_PRESET_BYPASS)}>
+              追加：绕过大陆规则
             </button>
-            <button className="ghost-btn" onClick={() => appendPreset(PRESET_CN)}>
-              追加：国内域名直连
+            <button className="ghost-btn" onClick={() => appendPreset(ROUTING_PRESET_BLACKLIST)}>
+              追加：黑名单规则
             </button>
-            <button className="ghost-btn" onClick={() => appendPreset(PRESET_ADS)}>
+            <button className="ghost-btn" onClick={() => appendPreset(ROUTING_PRESET_ADS)}>
               追加：广告拦截
+            </button>
+            <button className="ghost-btn" onClick={() => appendPreset(ROUTING_PRESET_CN)}>
+              追加：国内域名直连
             </button>
           </div>
           <p className="hint">
