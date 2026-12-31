@@ -10,6 +10,7 @@ import {
   UpdateInfo,
 } from "./api";
 import { Combo, Dialog, Icon } from "./ui";
+import { t } from "./i18n";
 
 export type ToastFn = (kind: "ok" | "err" | "info", text: string) => void;
 
@@ -213,29 +214,29 @@ export function AddServerDialog({
     { value: "aes-256-gcm", label: "aes-256-gcm" },
   ];
   const groupOptions = [
-    { value: "", label: "无" },
+    { value: "", label: t("无") },
     ...snap.subscriptions.map((s) => ({ value: s.id, label: s.remarks })),
   ];
 
   const save = async () => {
     if (!form.address.trim()) {
-      toast("err", "请填写地址");
+      toast("err", t("请填写地址"));
       setTab("basic");
       return;
     }
     if (form.type === "vless" && !form.uuid.trim()) {
-      toast("err", "请填写用户 ID (id)");
+      toast("err", t("请填写用户 ID (id)"));
       setTab("basic");
       return;
     }
     if (form.type !== "vless" && !form.password.trim()) {
-      toast("err", form.type === "trojan" ? "请填写密码 (password)" : "请填写密码");
+      toast("err", form.type === "trojan" ? t("请填写密码 (password)") : t("请填写密码"));
       setTab("basic");
       return;
     }
     const portNum = Number(form.port);
     if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
-      toast("err", "端口需为 1-65535 之间的整数");
+      toast("err", t("端口需为 1-65535 之间的整数"));
       setTab("basic");
       return;
     }
@@ -244,7 +245,7 @@ export function AddServerDialog({
     try {
       if (editing) {
         await api.updateNode(editing.id, link, group || null);
-        toast("ok", "节点已更新");
+        toast("ok", t("节点已更新"));
       } else {
         const res = await api.importLinks(link, group || null);
         toast(res.added > 0 ? "ok" : "info", res.message);
@@ -260,81 +261,81 @@ export function AddServerDialog({
 
   return (
     <Dialog
-      title={editing ? "编辑服务器" : "添加服务器"}
+      title={editing ? t("编辑服务器") : t("添加服务器")}
       width={860}
       onClose={onClose}
       footer={
         <>
           <button type="button" className="btn btn-primary" style={{ minWidth: 100 }} disabled={saving} onClick={() => void save()}>
-            确定
+            {t("确定")}
           </button>
           <button type="button" className="btn btn-default" style={{ minWidth: 100 }} onClick={onClose}>
-            取消
+            {t("取消")}
           </button>
         </>
       }
     >
       <div className="tabs">
         <button type="button" className={`tab ${tab === "basic" ? "active" : ""}`} onClick={() => setTab("basic")}>
-          配置项
+          {t("配置项")}
         </button>
         <button type="button" className={`tab ${tab === "tls" ? "active" : ""}`} onClick={() => setTab("tls")}>
-          传输层安全 (TLS)
+          {t("传输层安全 (TLS)")}
         </button>
         <button type="button" className={`tab ${tab === "network" ? "active" : ""}`} onClick={() => setTab("network")}>
-          传输协议 (network)
+          {t("传输协议 (network)")}
         </button>
       </div>
 
       {tab === "basic" && (
         <>
-          <FormRow label="配置项">
+          <FormRow label={t("配置项")}>
             <Combo
               value={form.type}
               options={typeOptions}
               onChange={(v) => set("type", v as NodeForm["type"])}
               width={220}
-              title="当前核心支持 VLESS / Trojan / Shadowsocks"
+              title={t("当前核心支持 VLESS / Trojan / Shadowsocks")}
             />
           </FormRow>
-          <FormRow label="别名 (remarks)">
-            <input className="tbx" value={form.remarks} onChange={(e) => set("remarks", e.target.value)} placeholder="节点备注名称" />
+          <FormRow label={t("别名 (remarks)")}>
+            <input className="tbx" value={form.remarks} onChange={(e) => set("remarks", e.target.value)} placeholder={t("节点备注名称")} />
           </FormRow>
-          <FormRow label="地址 (address)">
-            <input className="tbx" value={form.address} onChange={(e) => set("address", e.target.value)} placeholder="服务器地址或 IP" />
+          <FormRow label={t("地址 (address)")}>
+            <input className="tbx" value={form.address} onChange={(e) => set("address", e.target.value)} placeholder={t("服务器地址或 IP")} />
           </FormRow>
-          <FormRow label="端口 (port)">
+          <FormRow label={t("端口 (port)")}>
             <input className="tbx" value={form.port} onChange={(e) => set("port", e.target.value)} placeholder="443" />
           </FormRow>
           {form.type === "vless" && (
             <>
-              <FormRow label="用户 ID (id)">
+              <FormRow label={t("用户 ID (id)")}>
                 <input className="tbx" value={form.uuid} onChange={(e) => set("uuid", e.target.value)} placeholder="UUID" />
               </FormRow>
-              <FormRow label="流控 (flow)">
-                <input className="tbx" value={form.flow} onChange={(e) => set("flow", e.target.value)} disabled placeholder="留空（当前核心不支持 Vision 流控）" />
+              <FormRow label={t("流控 (flow)")}>
+                <input className="tbx" value={form.flow} onChange={(e) => set("flow", e.target.value)} disabled placeholder={t("留空（当前核心不支持 Vision 流控）")} />
               </FormRow>
-              <FormRow label="加密方式 (security)">
+              <FormRow label={t("加密方式 (security)")}>
                 <input className="tbx" value="none" disabled />
               </FormRow>
             </>
           )}
           {form.type === "trojan" && (
-            <FormRow label="密码 (password)">
-              <input className="tbx" value={form.password} onChange={(e) => set("password", e.target.value)} placeholder="密码" />
+            <FormRow label={t("密码 (password)")}>
+              <input className="tbx" value={form.password} onChange={(e) => set("password", e.target.value)} placeholder={t("密码")} />
             </FormRow>
           )}
           {form.type === "ss" && (
             <>
-              <FormRow label="加密方式 (encryption)">
+              <FormRow label={t("加密方式 (encryption)")}>
                 <Combo value={form.method} options={methodOptions} onChange={(v) => set("method", v)} width={220} />
               </FormRow>
-              <FormRow label="密码 (password)">
-                <input className="tbx" value={form.password} onChange={(e) => set("password", e.target.value)} placeholder="密码（核心要求为 UUID 格式）" />
+              <FormRow label={t("密码 (password)")}>
+                <input className="tbx" value={form.password} onChange={(e) => set("password", e.target.value)} placeholder={t("密码（核心要求为 UUID 格式）")} />
               </FormRow>
             </>
           )}
-          <FormRow label="订阅分组">
+          <FormRow label={t("订阅分组")}>
             <Combo value={group} options={groupOptions} onChange={setGroup} width={260} />
           </FormRow>
         </>
@@ -342,7 +343,7 @@ export function AddServerDialog({
 
       {tab === "tls" && (
         <>
-          <FormRow label="传输层安全 (TLS)">
+          <FormRow label={t("传输层安全 (TLS)")}>
             <Combo
               value={form.tls ? "tls" : "none"}
               options={tlsOptions}
@@ -351,37 +352,37 @@ export function AddServerDialog({
             />
           </FormRow>
           <FormRow label="SNI">
-            <input className="tbx" value={form.sni} onChange={(e) => set("sni", e.target.value)} disabled={!form.tls} placeholder="留空则使用地址" />
+            <input className="tbx" value={form.sni} onChange={(e) => set("sni", e.target.value)} disabled={!form.tls} placeholder={t("留空则使用地址")} />
           </FormRow>
           <FormRow label="Fingerprint">
-            <input className="tbx" value="" disabled placeholder="当前核心使用 rustls，忽略 uTLS 指纹" />
+            <input className="tbx" value="" disabled placeholder={t("当前核心使用 rustls，忽略 uTLS 指纹")} />
           </FormRow>
           <FormRow label="Alpn">
-            <input className="tbx" value={form.alpn} onChange={(e) => set("alpn", e.target.value)} disabled={!form.tls} placeholder="如 h2,http/1.1" />
+            <input className="tbx" value={form.alpn} onChange={(e) => set("alpn", e.target.value)} disabled={!form.tls} placeholder={t("如 h2,http/1.1")} />
           </FormRow>
-          <FormRow label="跳过证书验证 (allowInsecure)">
+          <FormRow label={t("跳过证书验证 (allowInsecure)")}>
             <label className="checkbox">
               <input type="checkbox" checked={form.allowInsecure} onChange={(e) => set("allowInsecure", e.target.checked)} disabled={!form.tls} />
-              <span>允许不安全的证书</span>
+              <span> {t("允许不安全的证书")} </span>
             </label>
           </FormRow>
           <FormRow label="EchConfigList">
-            <input className="tbx" value="" disabled placeholder="请通过分享链接导入 ECH 配置" />
+            <input className="tbx" value="" disabled placeholder={t("请通过分享链接导入 ECH 配置")} />
           </FormRow>
         </>
       )}
 
       {tab === "network" && (
         <>
-          <FormRow label="传输协议 (network)">
+          <FormRow label={t("传输协议 (network)")}>
             <Combo value={form.network} options={networkOptions} onChange={(v) => set("network", v as NodeForm["network"])} width={220} />
           </FormRow>
           {form.network === "ws" && (
             <>
               <FormRow label="Host">
-                <input className="tbx" value={form.host} onChange={(e) => set("host", e.target.value)} placeholder="伪装域名" />
+                <input className="tbx" value={form.host} onChange={(e) => set("host", e.target.value)} placeholder={t("伪装域名")} />
               </FormRow>
-              <FormRow label="路径 (path)">
+              <FormRow label={t("路径 (path)")}>
                 <input className="tbx" value={form.path} onChange={(e) => set("path", e.target.value)} placeholder="/" />
               </FormRow>
             </>
@@ -389,12 +390,12 @@ export function AddServerDialog({
           {form.network === "xhttp" && (
             <>
               <FormRow label="Host">
-                <input className="tbx" value={form.host} onChange={(e) => set("host", e.target.value)} placeholder="伪装域名" />
+                <input className="tbx" value={form.host} onChange={(e) => set("host", e.target.value)} placeholder={t("伪装域名")} />
               </FormRow>
-              <FormRow label="路径 (path)">
+              <FormRow label={t("路径 (path)")}>
                 <input className="tbx" value={form.path} onChange={(e) => set("path", e.target.value)} placeholder="/" />
               </FormRow>
-              <FormRow label="XHTTP 模式">
+              <FormRow label={t("XHTTP 模式")}>
                 <input className="tbx" value="stream-one" disabled />
               </FormRow>
             </>
@@ -441,10 +442,10 @@ export function SubEditDialog({
     { value: "V2rayN", label: "V2rayN" },
     { value: "Clash", label: "Clash" },
     { value: "Sing-box", label: "Sing-box" },
-    { value: "通用", label: "通用（自动识别）" },
+    { value: "通用", label: t("通用（自动识别）") },
   ];
   const convertOptions = [
-    { value: "none", label: "不转换" },
+    { value: "none", label: t("不转换") },
     { value: "v2rayn", label: "V2rayN" },
     { value: "clash", label: "Clash" },
     { value: "sing-box", label: "Sing-box" },
@@ -453,7 +454,7 @@ export function SubEditDialog({
   const save = async () => {
     const trimmed = url.trim();
     if (!trimmed) {
-      toast("err", "请填写订阅地址");
+      toast("err", t("请填写订阅地址"));
       return;
     }
     setSaving(true);
@@ -474,10 +475,10 @@ export function SubEditDialog({
       };
       if (sub) {
         await api.editSubscription(payload);
-        toast("ok", "订阅分组已修改");
+        toast("ok", t("订阅分组已修改"));
       } else {
         await api.addSubscription(payload.remarks, payload.url);
-        toast("ok", "订阅分组已添加");
+        toast("ok", t("订阅分组已添加"));
       }
       await refresh();
       onClose();
@@ -491,59 +492,59 @@ export function SubEditDialog({
 
   return (
     <Dialog
-      title="订阅分组设置"
+      title={t("订阅分组设置")}
       width={700}
       onClose={onClose}
       footer={
         <>
           <button type="button" className="btn btn-primary" style={{ minWidth: 100 }} disabled={saving} onClick={() => void save()}>
-            确定
+            {t("确定")}
           </button>
           <button type="button" className="btn btn-default" style={{ minWidth: 100 }} onClick={onClose}>
-            取消
+            {t("取消")}
           </button>
         </>
       }
     >
-      <FormRow label="别名">
-        <input className="tbx" value={remarks} onChange={(e) => setRemarks(e.target.value)} placeholder="订阅分组名称" />
+      <FormRow label={t("别名")}>
+        <input className="tbx" value={remarks} onChange={(e) => setRemarks(e.target.value)} placeholder={t("订阅分组名称")} />
       </FormRow>
-      <FormRow label="类型">
+      <FormRow label={t("类型")}>
         <Combo value={subType} options={typeOptions} onChange={setSubType} width={220} />
       </FormRow>
-      <FormRow label="可选地址 (Url)">
-        <input className="tbx" value={url} onChange={(e) => setUrl(e.target.value)} placeholder="订阅地址，如 https://example.com/sub" />
+      <FormRow label={t("可选地址 (Url)")}>
+        <input className="tbx" value={url} onChange={(e) => setUrl(e.target.value)} placeholder={t("订阅地址，如 https://example.com/sub")} />
       </FormRow>
-      <FormRow label="启用更新">
+      <FormRow label={t("启用更新")}>
         <label className="checkbox">
           <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
-          <span>启用</span>
+          <span> {t("启用")} </span>
         </label>
       </FormRow>
-      <FormRow label="自动更新间隔 (分钟)">
+      <FormRow label={t("自动更新间隔 (分钟)")}>
         <input className="tbx" value={interval} onChange={(e) => setIntervalMin(e.target.value)} style={{ maxWidth: 140 }} />
-        <span className="muted small">分钟；到点自动更新（每 20 秒检查一次），0 表示不自动更新</span>
+        <span className="muted small"> {t("分钟；到点自动更新（每 20 秒检查一次），0 表示不自动更新")} </span>
       </FormRow>
-      <FormRow label="别名正则过滤" hint="仅保留别名匹配该正则的节点，留空不过滤">
-        <input className="tbx" value={aliasFilter} onChange={(e) => setAliasFilter(e.target.value)} placeholder="如 香港|HK" />
+      <FormRow label={t("别名正则过滤")} hint={t("仅保留别名匹配该正则的节点，留空不过滤")}>
+        <input className="tbx" value={aliasFilter} onChange={(e) => setAliasFilter(e.target.value)} placeholder={t("如 香港|HK")} />
       </FormRow>
-      <FormRow label="订阅转换目标类型">
+      <FormRow label={t("订阅转换目标类型")}>
         <Combo value="none" options={convertOptions} onChange={() => {}} width={220} disabled />
       </FormRow>
-      <FormRow label="User Agent (可选)">
+      <FormRow label={t("User Agent (可选)")}>
         <input className="tbx" value={userAgent} onChange={(e) => setUserAgent(e.target.value)} placeholder="v2rayN-Rust" />
       </FormRow>
-      <FormRow label="预解析节点域名">
+      <FormRow label={t("预解析节点域名")}>
         <label className="checkbox">
           <input type="checkbox" checked={preResolve} onChange={(e) => setPreResolve(e.target.checked)} disabled />
-          <span>当前版本不支持预解析</span>
+          <span> {t("当前版本不支持预解析")} </span>
         </label>
       </FormRow>
-      <FormRow label="HTTP 请求头 (JSON)" hint="可选，示例：{&quot;X-hwid&quot;: &quot;my_device&quot;}">
-        <textarea className="tbx" rows={2} value="" disabled placeholder="当前版本不支持自定义请求头" />
+      <FormRow label={t("HTTP 请求头 (JSON)")} hint={t('可选，示例：{"X-hwid": "my_device"}')}>
+        <textarea className="tbx" rows={2} value="" disabled placeholder={t("当前版本不支持自定义请求头")} />
       </FormRow>
-      <FormRow label="备注备忘">
-        <input className="tbx" value={memo} onChange={(e) => setMemo(e.target.value)} placeholder="备注备忘" />
+      <FormRow label={t("备注备忘")}>
+        <input className="tbx" value={memo} onChange={(e) => setMemo(e.target.value)} placeholder={t("备注备忘")} />
       </FormRow>
     </Dialog>
   );
@@ -572,7 +573,7 @@ export function SubSettingDialog({
     try {
       await api.removeSubscription(sub.id);
       await refresh();
-      toast("ok", `已删除订阅分组「${sub.remarks}」`);
+      toast("ok", t("已删除订阅分组「{name}」", { name: sub.remarks }));
     } catch (e) {
       toast("err", errorText(e));
     }
@@ -581,18 +582,18 @@ export function SubSettingDialog({
   return (
     <>
       <Dialog
-        title="订阅分组设置"
+        title={t("订阅分组设置")}
         width={900}
         onClose={onClose}
         footer={
           <button type="button" className="btn btn-default" style={{ minWidth: 100 }} onClick={onClose}>
-            关闭
+            {t("关闭")}
           </button>
         }
       >
         <div className="menu-bar" style={{ margin: "0 0 8px 0" }}>
           <button type="button" className="menu-trigger" onClick={() => setEditing("new")}>
-            添加
+            {t("添加")}
           </button>
           <button
             type="button"
@@ -600,10 +601,10 @@ export function SubSettingDialog({
             disabled={!selected}
             onClick={() => selected && setConfirmDelete(selected)}
           >
-            删除
+            {t("删除")}
           </button>
           <button type="button" className="menu-trigger" disabled={!selected} onClick={() => selected && setEditing(selected)}>
-            编辑
+            {t("编辑")}
           </button>
           <button
             type="button"
@@ -611,10 +612,10 @@ export function SubSettingDialog({
             disabled={!selected}
             onClick={() => selected && onQr(selected.url)}
           >
-            分享
+            {t("分享")}
           </button>
           <button type="button" className="menu-trigger" onClick={onClose}>
-            关闭
+            {t("关闭")}
           </button>
         </div>
         <div style={{ border: "1px solid var(--border)", borderRadius: 4, overflow: "auto", maxHeight: "62vh" }}>
@@ -628,10 +629,10 @@ export function SubSettingDialog({
             </colgroup>
             <thead>
               <tr>
-                <th>别名</th>
-                <th>地址</th>
-                <th>启用</th>
-                <th>自动更新间隔</th>
+                <th> {t("别名")} </th>
+                <th> {t("地址")} </th>
+                <th> {t("启用")} </th>
+                <th> {t("自动更新间隔")} </th>
                 <th>User Agent</th>
               </tr>
             </thead>
@@ -659,7 +660,7 @@ export function SubSettingDialog({
               {snap.subscriptions.length === 0 && (
                 <tr>
                   <td colSpan={5} style={{ textAlign: "center", color: "var(--text-2)", padding: 24 }}>
-                    暂无订阅分组，点击「添加」新增
+                    {t("暂无订阅分组，点击「添加」新增")}
                   </td>
                 </tr>
               )}
@@ -677,8 +678,8 @@ export function SubSettingDialog({
       )}
       {confirmDelete && (
         <ConfirmDialog
-          title="删除订阅分组"
-          text={`确定删除订阅分组「${confirmDelete.remarks}」及其下所有节点？`}
+          title={t("删除订阅分组")}
+          text={t("确定删除订阅分组「{name}」及其下所有节点？", { name: confirmDelete.remarks })}
           onClose={() => setConfirmDelete(null)}
           onYes={() => {
             const sub = confirmDelete;
@@ -732,13 +733,13 @@ export function QrDialog({
             className="btn btn-primary"
             onClick={async () => {
               const ok = await copyText(text);
-              toast(ok ? "ok" : "err", ok ? "已复制到剪贴板" : "复制失败");
+              toast(ok ? "ok" : "err", ok ? t("已复制到剪贴板") : t("复制失败"));
             }}
           >
-            复制
+            {t("复制")}
           </button>
           <button type="button" className="btn btn-default" onClick={onClose}>
-            关闭
+            {t("关闭")}
           </button>
         </>
       }
@@ -749,7 +750,7 @@ export function QrDialog({
         ) : svg ? (
           <div className="qr-box" dangerouslySetInnerHTML={{ __html: svg }} />
         ) : (
-          <div className="muted">正在生成二维码…</div>
+          <div className="muted"> {t("正在生成二维码…")} </div>
         )}
         <div className="mono small" style={{ wordBreak: "break-all", userSelect: "text", maxHeight: 120, overflow: "auto" }}>
           {text}
@@ -782,13 +783,13 @@ export function CheckUpdateDialog({ onClose, toast }: { onClose: () => void; toa
 
   return (
     <Dialog
-      title="检查更新"
+      title={t("检查更新")}
       width={560}
       onClose={onClose}
       footer={
         <>
           <button type="button" className="btn btn-default" disabled={loading} onClick={() => void check()}>
-            仅检查
+            {t("仅检查")}
           </button>
           <button
             type="button"
@@ -798,42 +799,42 @@ export function CheckUpdateDialog({ onClose, toast }: { onClose: () => void; toa
               if (!info) return;
               try {
                 await api.openUrl(info.url);
-                toast("info", "已在浏览器打开下载页面");
+                toast("info", t("已在浏览器打开下载页面"));
               } catch (e) {
                 toast("err", errorText(e));
               }
             }}
           >
-            检查并更新
+            {t("检查并更新")}
           </button>
         </>
       }
     >
       <div className="row" style={{ marginBottom: 10 }}>
-        <label className="checkbox" title="当前版本直接连接 GitHub">
+        <label className="checkbox" title={t("当前版本直接连接 GitHub")}>
           <input type="checkbox" checked={false} readOnly disabled />
-          <span>通过代理更新</span>
+          <span> {t("通过代理更新")} </span>
         </label>
-        <label className="checkbox" title="当前版本仅检查正式版本">
+        <label className="checkbox" title={t("当前版本仅检查正式版本")}>
           <input type="checkbox" checked={false} readOnly disabled />
-          <span>检查 Pre-Release</span>
+          <span> {t("检查 Pre-Release")} </span>
         </label>
       </div>
       {error && <div className="notice err">{error}</div>}
-      {!info && !error && <div className="muted">{loading ? "正在检查更新…" : ""}</div>}
+      {!info && !error && <div className="muted">{loading ? t("正在检查更新…") : ""}</div>}
       {info && (
         <>
           <div className="row" style={{ marginBottom: 8 }}>
-            <span>当前版本：</span>
+            <span> {t("当前版本：")} </span>
             <span className="mono">v{info.current}</span>
             <span className="spacer" />
             {info.has_update ? (
-              <span className="badge err">发现新版本 v{info.latest}</span>
+              <span className="badge err">{t("发现新版本 v{ver}", { ver: info.latest })}</span>
             ) : (
-              <span className="badge ok">已是最新版本</span>
+              <span className="badge ok"> {t("已是最新版本")} </span>
             )}
           </div>
-          {info.published_at && <div className="muted small" style={{ marginBottom: 8 }}>发布时间：{info.published_at}</div>}
+          {info.published_at && <div className="muted small" style={{ marginBottom: 8 }}>{t("发布时间：{time}", { time: info.published_at })}</div>}
           {info.notes && (
             <textarea
               className="tbx mono small"
@@ -871,10 +872,10 @@ export function ConfirmDialog({
       footer={
         <>
           <button type="button" className="btn btn-primary" style={{ minWidth: 80 }} onClick={onYes}>
-            是
+           {t("是")}
           </button>
           <button type="button" className="btn btn-default" style={{ minWidth: 80 }} onClick={onClose}>
-            否
+           {t("否")}
           </button>
         </>
       }
@@ -900,7 +901,7 @@ export function InfoDialog({
       onClose={onClose}
       footer={
         <button type="button" className="btn btn-primary" style={{ minWidth: 90 }} onClick={onClose}>
-          确定
+          {t("确定")}
         </button>
       }
     >
@@ -930,7 +931,7 @@ export function DnsSettingDialog({
     try {
       await api.updateSettings({ ...snap.settings, use_doh: useDoh, doh_servers: servers.trim() });
       await refresh();
-      toast("ok", "DNS 设置已保存");
+      toast("ok", t("DNS 设置已保存"));
       onClose();
     } catch (e) {
       toast("err", errorText(e));
@@ -941,27 +942,27 @@ export function DnsSettingDialog({
 
   return (
     <Dialog
-      title="DNS 设置"
+      title={t("DNS 设置")}
       width={700}
       onClose={onClose}
       footer={
         <>
           <button type="button" className="btn btn-primary" style={{ minWidth: 100 }} disabled={saving} onClick={() => void save()}>
-            确定
+            {t("确定")}
           </button>
           <button type="button" className="btn btn-default" style={{ minWidth: 100 }} onClick={onClose}>
-            取消
+            {t("取消")}
           </button>
         </>
       }
     >
-      <FormRow label="启用 DoH 解析" hint="节点服务器地址由 DoH 解析，避免本地 DNS 污染">
+      <FormRow label={t("启用 DoH 解析")} hint={t("节点服务器地址由 DoH 解析，避免本地 DNS 污染")}>
         <label className="checkbox">
           <input type="checkbox" checked={useDoh} onChange={(e) => setUseDoh(e.target.checked)} />
-          <span>使用 DoH 解析节点域名</span>
+          <span> {t("使用 DoH 解析节点域名")} </span>
         </label>
       </FormRow>
-      <FormRow label="DoH 服务器" hint="每行一个 URL，留空使用核心默认（https://223.5.5.5/dns-query 等）">
+      <FormRow label={t("DoH 服务器")} hint={t("每行一个 URL，留空使用核心默认（https://223.5.5.5/dns-query 等）")}>
         <textarea
           className="tbx mono"
           rows={6}
@@ -978,13 +979,13 @@ export function DnsSettingDialog({
             try {
               const ips = await api.testDoh();
               setTestResult(ips);
-              toast("ok", `DoH 测试完成：${ips.join(", ") || "无结果"}`);
+              toast("ok", t("DoH 测试完成：{res}", { res: ips.join(", ") || t("无结果") }));
             } catch (e) {
               toast("err", errorText(e));
             }
           }}
         >
-          测试 DoH
+          {t("测试 DoH")}
         </button>
         {testResult && <span className="muted small mono">{testResult.join(", ")}</span>}
       </div>
@@ -1007,14 +1008,14 @@ export function RulesetBadge({
   return (
     <div className="row wrap" style={{ gap: 6 }}>
       <span className="muted small">
-        GeoIP {r.geoip_cached ? size(r.geoip_size) : "未下载"}，cn {mark(r.geoip_cn)}，GeoSite{" "}
-        {r.geosite_cached ? size(r.geosite_size) : "未下载"}，cn {mark(r.geosite_cn)}，gfw {mark(r.geosite_gfw)}，ads{" "}
+        GeoIP {r.geoip_cached ? size(r.geoip_size) : t("未下载")}，cn {mark(r.geoip_cn)}，GeoSite{" "}
+        {r.geosite_cached ? size(r.geosite_size) : t("未下载")}，cn {mark(r.geosite_cn)}，gfw {mark(r.geosite_gfw)}，ads{" "}
         {mark(r.geosite_ads)}
       </span>
       <button type="button" className="btn btn-default" disabled={updating} onClick={onUpdate}>
-        {updating ? "更新中…" : "更新规则集"}
+        {updating ? t("更新中…") : t("更新规则集")}
       </button>
-      {r.warning && <span className="badge warn" title={r.warning}>规则集警告</span>}
+      {r.warning && <span className="badge warn" title={r.warning}> {t("规则集警告")} </span>}
     </div>
   );
 }

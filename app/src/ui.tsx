@@ -1,5 +1,6 @@
 import { ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ICONS } from "./icons";
+import { t } from "./i18n";
 
 export function fontScale(): number {
   const raw = getComputedStyle(document.documentElement).getPropertyValue("--font-size");
@@ -174,9 +175,11 @@ export function Combo({
 export interface MenuItemDef {
   key: string;
   label?: string;
+  icon?: string;
   shortcut?: string;
   disabled?: boolean;
   checked?: boolean;
+  danger?: boolean;
   separator?: boolean;
   onClick?: () => void;
   submenu?: MenuItemDef[];
@@ -227,7 +230,7 @@ export function MenuList({
                 rowRefs.current[item.key] = el;
               }}
               title={item.title}
-              className={`menu-row ${item.disabled ? "disabled" : ""} ${openSub === item.key ? "open" : ""}`}
+              className={`menu-row ${item.disabled ? "disabled" : ""} ${item.danger ? "danger" : ""} ${openSub === item.key ? "open" : ""}`}
               onMouseEnter={() => {
                 if (item.disabled) {
                   setOpenSub(null);
@@ -253,10 +256,16 @@ export function MenuList({
                 item.onClick?.();
               }}
             >
-              {item.checked !== undefined && (
+              {item.checked !== undefined ? (
                 <span className="menu-check">{item.checked && <Icon name="Tick" size={12} />}</span>
+              ) : (
+                item.icon && (
+                  <span className="menu-icon">
+                    <Icon name={item.icon} size={13} />
+                  </span>
+                )
               )}
-              <span>{item.label}</span>
+              <span className="menu-label">{item.label}</span>
               {item.shortcut && <span className="shortcut">{item.shortcut}</span>}
               {hasSub && (
                 <span className="sub-arrow">
@@ -368,7 +377,7 @@ export function Dialog({
       >
         <div className="dialog-titlebar">
           <span className="dialog-title">{title}</span>
-          <button type="button" className="icon-btn" onClick={onClose} title="关闭">
+          <button type="button" className="icon-btn" onClick={onClose} title={t("关闭")}>
             <Icon name="Close" size={16} />
           </button>
         </div>
