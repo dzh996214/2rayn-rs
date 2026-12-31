@@ -4,7 +4,12 @@ ip:10.0.0.0/8,direct
 ip:172.16.0.0/12,direct
 ip:192.168.0.0/16,direct
 ip:169.254.0.0/16,direct
-# 国内常见域名直连（绕过大陆）
+# GeoIP / GeoSite 规则集（绕过大陆：私有地址与国内 IP / 域名直连；需「更新规则集」，未下载时退回下方静态列表）
+geoip:private,direct
+geoip:cn,direct
+geosite:private,direct
+geosite:cn,direct
+# 国内常见域名直连（静态回退）
 domain:cn,direct
 domain:baidu.com,direct
 domain:qq.com,direct
@@ -37,29 +42,10 @@ domain:12306.cn,direct
 domain:gov.cn,direct
 domain:edu.cn,direct`;
 
-export const ROUTING_PRESET_BLACKLIST = `# 黑名单模式：列出的目标走代理 / 阻止，其余直连
-domain:google.com,proxy
-domain:googleapis.com,proxy
-domain:gstatic.com,proxy
-domain:youtube.com,proxy
-domain:youtu.be,proxy
-domain:facebook.com,proxy
-domain:fbcdn.net,proxy
-domain:instagram.com,proxy
-domain:twitter.com,proxy
-domain:x.com,proxy
-domain:telegram.org,proxy
-domain:t.me,proxy
-domain:whatsapp.com,proxy
-domain:github.com,proxy
-domain:githubusercontent.com,proxy
-domain:openai.com,proxy
-domain:chatgpt.com,proxy
-domain:wikipedia.org,proxy
-domain:bbc.com,proxy
-domain:nytimes.com,proxy
-keyword:doubleclick,block
-keyword:googlesyndication,block`;
+export const ROUTING_PRESET_BLACKLIST = `# 黑名单模式：列出的目标走代理 / 阻止，其余直连（需要 GeoIP / GeoSite 规则集）
+geosite:gfw,proxy
+geosite:category-ads-all,block
+geoip:private,direct`;
 
 export const ROUTING_PRESET_ADS = `# 常见广告域名拦截
 keyword:doubleclick,block

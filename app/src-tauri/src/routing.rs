@@ -4,6 +4,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use serde::Serialize;
 use v2rayn_core::addr::{Address, TargetAddr};
+use v2rayn_core::geodata::{GeoIpDatabase, GeoSiteDatabase};
 use v2rayn_core::outbound::{DirectOutbound, Outbound};
 use v2rayn_core::transport::BoxedTransport;
 use v2rayn_core::{Error as CoreError, Result as CoreResult};
@@ -37,6 +38,8 @@ enum Matcher {
     DomainFull(String),
     Keyword(String),
     Ip(IpMatcher),
+    GeoIp(String),
+    GeoSite(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,6 +133,18 @@ fn parse_rule_line(line: &str, line_no: usize) -> Result<RouteRule, String> {
             return Err(format!("第 {line_no} 行: 关键字为空"));
         }
         Matcher::Keyword(keyword)
+    } else if let Some(rest) = lower.strip_prefix("geoip:") {
+        let code = rest.trim().trim_start_matches("!").to_string();
+        if code.is_empty() {
+            return Err(format!("第 {line_no} 行: geoip 代码为空"));
+        }
+        Matcher::GeoIp(code)
+    } else if let Some(rest) = lower.strip_prefix("geosite:") {
+        let code = rest.trim().trim_start_matches("!").to_string();
+        if code.is_empty() {
+            return Err(format!("第 {line_no} 行: geosite 代码为空"));
+        }
+        Matcher::GeoSite(code)
     } else if let Some(rest) = lower.strip_prefix("ip:") {
         Matcher::Ip(parse_ip_matcher(rest).map_err(|e| format!("第 {line_no} 行: {e}"))?)
     } else if let Some(rest) = lower.strip_prefix("cidr:") {
@@ -174,6 +189,8 @@ fn rule_view(rule: &RouteRule) -> RouteRuleView {
         Matcher::Ip(IpMatcher::Cidr { network, prefix }) => {
             ("cidr", format!("{network}/{prefix}"))
         }
+        Matcher::GeoIp(code) => ("geoip", code.clone()),
+        Matcher::GeoSite(code) => ("geosite", code.clone()),
     };
     RouteRuleView {
         line: rule.line,
@@ -212,7 +229,40 @@ fn ip_matches(matcher: &IpMatcher, ip: IpAddr) -> bool {
     }
 }
 
-fn rule_matches(rule: &RouteRule, target: &TargetAddr) -> bool {
+/// Loaded GeoIP / GeoSite databases used by `geoip:<code>` / `geosite:<code>` rules.
+pub struct GeoRules {
+    pub geoip: Option<GeoIpDatabase>,
+    pub geosite: Option<GeoSiteDatabase>,
+}
+
+impl GeoRules {
+    pub fn new(geoip: Option<GeoIpDatabase>, geosite: Option<GeoSiteDatabase>) -> Self {
+        Self { geoip, geosite }
+    }
+
+    pub fn has_geoip_code(&self, code: &str) -> bool {
+        self.geoip
+            .as_ref()
+            .map(|db| db.get(code).is_some())
+            .unwrap_or(false)
+    }
+
+    pub fn has_geosite_code(&self, code: &str) -> bool {
+        self.geosite
+            .as_ref()
+            .map(|db| db.get(code).is_some())
+            .unwrap_or(false)
+    }
+}
+
+/// True when any rule needs a GeoIP / GeoSite database.
+pub fn uses_geo_rules(rules: &[RouteRule]) -> bool {
+    rules
+        .iter()
+        .any(|rule| matches!(rule.matcher, Matcher::GeoIp(_) | Matcher::GeoSite(_)))
+}
+
+fn rule_matches(rule: &RouteRule, target: &TargetAddr, geo: Option<&GeoRules>) -> bool {
     let host = target.host_string().to_ascii_lowercase();
     let ip = match &target.address {
         Address::Ip(ip) => Some(*ip),
@@ -228,13 +278,25 @@ fn rule_matches(rule: &RouteRule, target: &TargetAddr) -> bool {
         Matcher::DomainFull(domain) => ip.is_none() && host == *domain,
         Matcher::Keyword(keyword) => ip.is_none() && host.contains(keyword.as_str()),
         Matcher::Ip(matcher) => ip.map(|ip| ip_matches(matcher, ip)).unwrap_or(false),
+        Matcher::GeoIp(code) => match (geo.and_then(|g| g.geoip.as_ref()), ip) {
+            (Some(db), Some(ip)) => db.match_ip(code, ip),
+            _ => false,
+        },
+        Matcher::GeoSite(code) => match (geo.and_then(|g| g.geosite.as_ref()), ip) {
+            (Some(db), None) => db.match_domain(code, &host),
+            _ => false,
+        },
     }
 }
 
 /// Returns the action of the first matching rule, or `None` when nothing matches.
-pub fn rule_action(rules: &[RouteRule], target: &TargetAddr) -> Option<RouteAction> {
+pub fn rule_action(
+    rules: &[RouteRule],
+    target: &TargetAddr,
+    geo: Option<&GeoRules>,
+) -> Option<RouteAction> {
     for rule in rules {
-        if rule_matches(rule, target) {
+        if rule_matches(rule, target, geo) {
             return Some(rule.action);
         }
     }
@@ -243,7 +305,16 @@ pub fn rule_action(rules: &[RouteRule], target: &TargetAddr) -> Option<RouteActi
 
 /// Returns the action of the first matching rule, or `Proxy` when nothing matches.
 pub fn match_action(rules: &[RouteRule], target: &TargetAddr) -> RouteAction {
-    rule_action(rules, target).unwrap_or(RouteAction::Proxy)
+    rule_action(rules, target, None).unwrap_or(RouteAction::Proxy)
+}
+
+/// Like `match_action` but with GeoIP / GeoSite databases available.
+pub fn match_action_with(
+    rules: &[RouteRule],
+    target: &TargetAddr,
+    geo: Option<&GeoRules>,
+) -> RouteAction {
+    rule_action(rules, target, geo).unwrap_or(RouteAction::Proxy)
 }
 
 /// Outbound wrapper that routes each connection by target host (domain / IP / CIDR):
@@ -253,6 +324,7 @@ pub struct RoutingOutbound {
     proxy: Arc<dyn Outbound>,
     direct: DirectOutbound,
     default_action: RouteAction,
+    geo: Option<Arc<GeoRules>>,
 }
 
 impl RoutingOutbound {
@@ -272,14 +344,21 @@ impl RoutingOutbound {
             proxy,
             direct: DirectOutbound::default(),
             default_action,
+            geo: None,
         }
+    }
+
+    /// Attaches loaded GeoIP / GeoSite databases for `geoip:` / `geosite:` rules.
+    pub fn with_geo(mut self, geo: Arc<GeoRules>) -> Self {
+        self.geo = Some(geo);
+        self
     }
 }
 
 #[async_trait::async_trait]
 impl Outbound for RoutingOutbound {
     async fn connect_tcp(&self, target: &TargetAddr) -> CoreResult<BoxedTransport> {
-        match rule_action(&self.rules, target).unwrap_or(self.default_action) {
+        match rule_action(&self.rules, target, self.geo.as_deref()).unwrap_or(self.default_action) {
             RouteAction::Direct => {
                 tracing::debug!("路由: {target} → 直连");
                 self.direct.connect_tcp(target).await
@@ -293,7 +372,7 @@ impl Outbound for RoutingOutbound {
     }
 
     async fn dns_query(&self, server: &TargetAddr, query: &[u8]) -> CoreResult<Bytes> {
-        match rule_action(&self.rules, server).unwrap_or(self.default_action) {
+        match rule_action(&self.rules, server, self.geo.as_deref()).unwrap_or(self.default_action) {
             RouteAction::Direct => self.direct.dns_query(server, query).await,
             RouteAction::Block => Err(CoreError::Protocol(format!(
                 "已按路由规则阻止 DNS 查询: {server}"
@@ -475,10 +554,67 @@ sub.test.org proxy
         let target_proxy = target("www.google.com", 443);
         let target_ads = target("cdn-ads.net", 443);
         let target_other = target("example.cn", 443);
-        assert_eq!(rule_action(&rules, &target_proxy), Some(RouteAction::Proxy));
-        assert_eq!(rule_action(&rules, &target_ads), Some(RouteAction::Block));
-        assert_eq!(rule_action(&rules, &target_other), None);
+        assert_eq!(rule_action(&rules, &target_proxy, None), Some(RouteAction::Proxy));
+        assert_eq!(rule_action(&rules, &target_ads, None), Some(RouteAction::Block));
+        assert_eq!(rule_action(&rules, &target_other, None), None);
         assert_eq!(match_action(&rules, &target_other), RouteAction::Proxy);
+    }
+
+    #[test]
+    fn geoip_and_geosite_rules_parse_and_match() {
+        let rules = parse_rules(
+            "geoip:cn,direct\ngeosite:cn,direct\ngeosite:category-ads-all,block\ngeosite:gfw,proxy",
+        )
+        .unwrap();
+        assert!(uses_geo_rules(&rules));
+        let views = rule_views(&rules);
+        assert_eq!((views[0].kind.as_str(), views[0].pattern.as_str()), ("geoip", "cn"));
+        assert_eq!((views[1].kind.as_str(), views[1].pattern.as_str()), ("geosite", "cn"));
+        assert_eq!(
+            (views[2].kind.as_str(), views[2].pattern.as_str()),
+            ("geosite", "category-ads-all")
+        );
+        assert_eq!((views[3].kind.as_str(), views[3].pattern.as_str()), ("geosite", "gfw"));
+        assert!(parse_rules("geoip:  ,direct").is_err());
+        assert!(parse_rules("geosite:,direct").is_err());
+
+        let geoip = GeoIpDatabase::parse_text("1.0.1.0/24\n10.0.0.0/8\n", "cn").unwrap();
+        let geosite = GeoSiteDatabase::parse_text(
+            "baidu.com\nfull:ads.example.com\n",
+            "cn",
+        )
+        .unwrap();
+        let ads = GeoSiteDatabase::parse_text("doubleclick.net\n", "category-ads-all").unwrap();
+        let mut merged = geosite;
+        for code in ads.codes() {
+            if let Some(set) = ads.get(code) {
+                merged.insert(code, set.clone());
+            }
+        }
+        let gfw = GeoSiteDatabase::parse_text("google.com\n", "gfw").unwrap();
+        for code in gfw.codes() {
+            if let Some(set) = gfw.get(code) {
+                merged.insert(code, set.clone());
+            }
+        }
+        let geo = GeoRules::new(Some(geoip), Some(merged));
+        assert!(geo.has_geoip_code("cn"));
+        assert!(geo.has_geosite_code("cn"));
+        assert!(geo.has_geosite_code("gfw"));
+        assert!(!geo.has_geosite_code("missing"));
+
+        assert_eq!(match_action_with(&rules, &target("1.0.1.8", 443), Some(&geo)), RouteAction::Direct);
+        assert_eq!(match_action_with(&rules, &target("www.baidu.com", 443), Some(&geo)), RouteAction::Direct);
+        assert_eq!(match_action_with(&rules, &target("ad.doubleclick.net", 443), Some(&geo)), RouteAction::Block);
+        assert_eq!(match_action_with(&rules, &target("www.google.com", 443), Some(&geo)), RouteAction::Proxy);
+        assert_eq!(match_action_with(&rules, &target("unmatched.example", 443), Some(&geo)), RouteAction::Proxy);
+        // Without databases geo rules never match.
+        assert_eq!(match_action_with(&rules, &target("www.baidu.com", 443), None), RouteAction::Proxy);
+        // Domain rules must not match IP literals and vice versa.
+        let only_site = parse_rules("geosite:cn,direct").unwrap();
+        assert_eq!(match_action_with(&only_site, &target("1.0.1.8", 443), Some(&geo)), RouteAction::Proxy);
+        let only_ip = parse_rules("geoip:cn,direct").unwrap();
+        assert_eq!(match_action_with(&only_ip, &target("www.baidu.com", 443), Some(&geo)), RouteAction::Proxy);
     }
 
 }

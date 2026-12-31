@@ -71,6 +71,21 @@ export interface LatencyResult {
   ts: number;
 }
 
+export interface RulesetStatus {
+  geoip_cached: boolean;
+  geosite_cached: boolean;
+  geoip_size: number;
+  geosite_size: number;
+  geoip_codes: number;
+  geosite_codes: number;
+  geoip_cn: boolean;
+  geosite_cn: boolean;
+  geosite_gfw: boolean;
+  geosite_ads: boolean;
+  loaded: boolean;
+  warning: string | null;
+}
+
 export interface Snapshot {
   nodes: NodeInfo[];
   selected_id: string | null;
@@ -92,6 +107,7 @@ export interface Snapshot {
   routing_error: string | null;
   tun_active: boolean;
   tun_error: string | null;
+  ruleset: RulesetStatus;
 }
 
 export interface ImportResult {
@@ -128,6 +144,7 @@ export const api = {
   testDoh: (domain?: string) => invoke<string[]>("test_doh", { domain: domain ?? null }),
   previewRoutingRules: (text: string) =>
     invoke<RouteRuleView[]>("preview_routing_rules", { text }),
+  updateRulesets: () => invoke<Snapshot>("update_rulesets"),
 };
 
 export function errorText(err: unknown): string {

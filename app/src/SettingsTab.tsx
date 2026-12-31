@@ -50,6 +50,7 @@ export default function SettingsTab({
   const [dohBusy, setDohBusy] = useState(false);
   const [dohResult, setDohResult] = useState<string[] | null>(null);
   const [preview, setPreview] = useState<PreferredIpView[] | null>(null);
+  const [rulesetBusy, setRulesetBusy] = useState(false);
 
   useEffect(() => {
     if (saved) setForm(saved);
@@ -153,6 +154,30 @@ export default function SettingsTab({
       setAutoBusy(false);
     }
   };
+
+  const doUpdateRulesets = async () => {
+    setRulesetBusy(true);
+    setNotice({ kind: "info", text: "正在更新 GeoIP / GeoSite 规则集…" });
+    try {
+      const next = await api.updateRulesets();
+      setSnap(next);
+      const rs = next.ruleset;
+      if (rs.warning) {
+        setNotice({ kind: "err", text: `规则集更新完成，但有警告：${rs.warning}` });
+      } else {
+        setNotice({
+          kind: "ok",
+          text: `规则集已更新：GeoIP ${rs.geoip_codes} 个代码，GeoSite ${rs.geosite_codes} 个代码`,
+        });
+      }
+    } catch (err) {
+      setNotice({ kind: "err", text: errorText(err) });
+    } finally {
+      setRulesetBusy(false);
+    }
+  };
+
+  const rs = snap?.ruleset;
 
   return (
     <div className="settings-page">
@@ -527,6 +552,46 @@ export default function SettingsTab({
               ? "系统托盘：左键点击图标显示主窗口；右键菜单可显示窗口、连接/断开、退出。修改后需保存设置。"
               : "移动端无系统托盘与开机自启设置。"}
           </p>
+        </div>
+
+        <div className="card settings-card">
+          <div className="card-head">
+            <h2>GeoIP / GeoSite 规则集</h2>
+            <span className={`badge ${rs?.geoip_cn && rs?.geosite_cn ? "tls" : "ws"}`}>
+              {rs?.geoip_cn && rs?.geosite_cn ? "cn 规则可用" : rs?.loaded ? "部分可用" : "未加载"}
+            </span>
+          </div>
+          <div className="about-rows">
+            <div>
+              <span>GeoIP (geoip.dat)</span>
+              <strong>
+                {rs?.geoip_cached
+                  ? `${(rs.geoip_size / 1048576).toFixed(1)} MB · ${rs.geoip_codes || "—"} 个代码${rs.geoip_cn ? " · cn ✓" : " · cn ✗"}`
+                  : "未下载"}
+              </strong>
+            </div>
+            <div>
+              <span>GeoSite (geosite.dat)</span>
+              <strong>
+                {rs?.geosite_cached
+                  ? `${(rs.geosite_size / 1048576).toFixed(1)} MB · ${rs.geosite_codes || "—"} 个代码${rs.geosite_cn ? " · cn ✓" : ""}${rs.geosite_gfw ? " · gfw ✓" : ""}${rs.geosite_ads ? " · ads ✓" : ""}`
+                  : "未下载"}
+              </strong>
+            </div>
+          </div>
+          <p className="hint">
+            路由规则里的 <code className="mono">geoip:cn</code> / <code className="mono">geosite:cn</code> /{" "}
+            <code className="mono">geosite:gfw</code> / <code className="mono">geosite:category-ads-all</code>{" "}
+            依赖这两个数据库（Loyalsoldier/v2ray-rules-dat），缓存到应用数据目录的{" "}
+            <code className="mono">rulesets/</code>，首次连接时自动下载；离线时使用已有缓存。若下载失败，对应的
+            geo 规则不会命中（绕过大陆预设中的静态域名列表仍生效）。
+          </p>
+          {rs?.warning && <p className="hint warn">{rs.warning}</p>}
+          <div className="row tight">
+            <button className="primary-btn" onClick={() => void doUpdateRulesets()} disabled={rulesetBusy}>
+              {rulesetBusy ? "更新中…" : "更新规则集"}
+            </button>
+          </div>
         </div>
 
         <div className="card settings-card about-card">

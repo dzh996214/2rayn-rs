@@ -42,6 +42,7 @@ export default function RoutingTab({ snap, setSnap, setNotice }: Props) {
   const [preview, setPreview] = useState<RouteRuleView[] | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [rulesetBusy, setRulesetBusy] = useState(false);
 
   useEffect(() => {
     if (saved) {
@@ -89,6 +90,26 @@ export default function RoutingTab({ snap, setSnap, setNotice }: Props) {
       setNotice({ kind: "err", text: errorText(err) });
     } finally {
       setSaving(false);
+    }
+  };
+
+  const doUpdateRulesets = async () => {
+    setRulesetBusy(true);
+    setNotice({ kind: "info", text: "正在更新 GeoIP / GeoSite 规则集…" });
+    try {
+      const next = await api.updateRulesets();
+      setSnap(next);
+      const rs = next.ruleset;
+      setNotice({
+        kind: rs.warning ? "err" : "ok",
+        text: rs.warning
+          ? `规则集更新完成，但有警告：${rs.warning}`
+          : `规则集已更新：GeoIP ${rs.geoip_codes} 个代码，GeoSite ${rs.geosite_codes} 个代码`,
+      });
+    } catch (err) {
+      setNotice({ kind: "err", text: errorText(err) });
+    } finally {
+      setRulesetBusy(false);
     }
   };
 
@@ -176,6 +197,23 @@ export default function RoutingTab({ snap, setSnap, setNotice }: Props) {
               追加：国内域名直连
             </button>
           </div>
+          <p className="hint">
+            GeoIP / GeoSite：<code className="mono">geoip:cn,direct</code>、<code className="mono">geosite:cn,direct</code>、
+            <code className="mono">geosite:gfw,proxy</code>、<code className="mono">geosite:category-ads-all,block</code>
+            （需规则集：GeoIP{" "}
+            {snap?.ruleset.geoip_cached
+              ? `${(snap.ruleset.geoip_size / 1048576).toFixed(1)} MB${snap.ruleset.geoip_cn ? "，cn ✓" : ""}`
+              : "未下载"}
+            ，GeoSite{" "}
+            {snap?.ruleset.geosite_cached
+              ? `${(snap.ruleset.geosite_size / 1048576).toFixed(1)} MB${snap.ruleset.geosite_cn ? "，cn ✓" : ""}${snap.ruleset.geosite_gfw ? "，gfw ✓" : ""}${snap.ruleset.geosite_ads ? "，ads ✓" : ""}`
+              : "未下载"}
+            ）{" "}
+            <button className="ghost-btn tiny" onClick={() => void doUpdateRulesets()} disabled={rulesetBusy}>
+              {rulesetBusy ? "更新中…" : "更新规则集"}
+            </button>
+          </p>
+          {snap?.ruleset.warning && <p className="hint warn">{snap.ruleset.warning}</p>}
           <p className="hint">
             语法：<code className="mono">domain:example.com,direct</code>（后缀，含子域）、
             <code className="mono">full:www.google.com,proxy</code>（完全匹配）、

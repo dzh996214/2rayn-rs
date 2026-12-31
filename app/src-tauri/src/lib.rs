@@ -19,6 +19,8 @@ use tokio::net::TcpListener;
 use tokio::sync::{oneshot, Semaphore, Mutex as AsyncMutex};
 use url::Url;
 use v2rayn_core::dns::DohResolver;
+use v2rayn_core::geodata::{GeoIpDatabase, GeoSiteDatabase};
+use v2rayn_core::ruleset::{RulesetCache, RulesetSource};
 use v2rayn_core::outbound::proxy_ip::ChainProxy;
 use v2rayn_core::outbound::{
     parse_preferred_ip_list, HttpConnectOutbound, Outbound, PreferredIpEntry, ProxyIpOutbound,
@@ -34,7 +36,9 @@ pub mod http_inbound;
 pub mod routing;
 pub mod tun;
 use http_inbound::HttpProxyServer;
-use routing::{parse_rules, rule_views, RouteAction, RouteRuleView, RoutingOutbound};
+use routing::{
+    parse_rules, rule_views, uses_geo_rules, GeoRules, RouteAction, RouteRuleView, RoutingOutbound,
+};
 
 const MAX_LOGS: usize = 400;
 const DEFAULT_LISTEN_PORT: u16 = 10808;
@@ -162,7 +166,7 @@ pub struct Settings {
     pub tun_enabled: bool,
 }
 
-const DEFAULT_ROUTING_RULES: &str = "# 局域网与回环直连\nip:127.0.0.0/8,direct\nip:10.0.0.0/8,direct\nip:172.16.0.0/12,direct\nip:192.168.0.0/16,direct\nip:169.254.0.0/16,direct\n# 国内常见域名直连（绕过大陆）\ndomain:cn,direct\ndomain:baidu.com,direct\ndomain:qq.com,direct\ndomain:weixin.qq.com,direct\ndomain:tencent.com,direct\ndomain:taobao.com,direct\ndomain:tmall.com,direct\ndomain:alipay.com,direct\ndomain:alicdn.com,direct\ndomain:aliyun.com,direct\ndomain:aliyuncs.com,direct\ndomain:jd.com,direct\ndomain:163.com,direct\ndomain:126.com,direct\ndomain:bilibili.com,direct\ndomain:hdslb.com,direct\ndomain:zhihu.com,direct\ndomain:weibo.com,direct\ndomain:sina.com.cn,direct\ndomain:sohu.com,direct\ndomain:douyin.com,direct\ndomain:bytedance.com,direct\ndomain:toutiao.com,direct\ndomain:iqiyi.com,direct\ndomain:youku.com,direct\ndomain:meituan.com,direct\ndomain:xiaomi.com,direct\ndomain:huawei.com,direct\ndomain:12306.cn,direct\ndomain:gov.cn,direct\ndomain:edu.cn,direct";
+const DEFAULT_ROUTING_RULES: &str = "# 局域网与回环直连\nip:127.0.0.0/8,direct\nip:10.0.0.0/8,direct\nip:172.16.0.0/12,direct\nip:192.168.0.0/16,direct\nip:169.254.0.0/16,direct\n# GeoIP / GeoSite 规则集（绕过大陆：私有地址与国内 IP / 域名直连；需「更新规则集」，未下载时退回下方静态列表）\ngeoip:private,direct\ngeoip:cn,direct\ngeosite:private,direct\ngeosite:cn,direct\n# 国内常见域名直连（静态回退）\ndomain:cn,direct\ndomain:baidu.com,direct\ndomain:qq.com,direct\ndomain:weixin.qq.com,direct\ndomain:tencent.com,direct\ndomain:taobao.com,direct\ndomain:tmall.com,direct\ndomain:alipay.com,direct\ndomain:alicdn.com,direct\ndomain:aliyun.com,direct\ndomain:aliyuncs.com,direct\ndomain:jd.com,direct\ndomain:163.com,direct\ndomain:126.com,direct\ndomain:bilibili.com,direct\ndomain:hdslb.com,direct\ndomain:zhihu.com,direct\ndomain:weibo.com,direct\ndomain:sina.com.cn,direct\ndomain:sohu.com,direct\ndomain:douyin.com,direct\ndomain:bytedance.com,direct\ndomain:toutiao.com,direct\ndomain:iqiyi.com,direct\ndomain:youku.com,direct\ndomain:meituan.com,direct\ndomain:xiaomi.com,direct\ndomain:huawei.com,direct\ndomain:12306.cn,direct\ndomain:gov.cn,direct\ndomain:edu.cn,direct";
 
 fn default_routing_enabled() -> bool {
     true
@@ -253,6 +257,23 @@ pub struct Snapshot {
     pub routing_error: Option<String>,
     pub tun_active: bool,
     pub tun_error: Option<String>,
+    pub ruleset: RulesetStatus,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RulesetStatus {
+    pub geoip_cached: bool,
+    pub geosite_cached: bool,
+    pub geoip_size: u64,
+    pub geosite_size: u64,
+    pub geoip_codes: usize,
+    pub geosite_codes: usize,
+    pub geoip_cn: bool,
+    pub geosite_cn: bool,
+    pub geosite_gfw: bool,
+    pub geosite_ads: bool,
+    pub loaded: bool,
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -377,11 +398,15 @@ pub struct AppState {
     testing: Arc<Mutex<HashSet<String>>>,
     system_proxy_active: AtomicBool,
     tun_error: Mutex<Option<String>>,
+    rulesets: RulesetCache,
+    geo: AsyncMutex<Option<Arc<GeoRules>>>,
+    ruleset_warning: Mutex<Option<String>>,
 }
 
 impl AppState {
     fn new(data_dir: PathBuf, logs: Arc<LogBuffer>, resource_dir: PathBuf) -> Self {
         let store = load_store(&data_dir);
+        let rulesets = RulesetCache::new(data_dir.join("rulesets"));
         Self {
             data_dir,
             resource_dir,
@@ -392,7 +417,99 @@ impl AppState {
             testing: Arc::new(Mutex::new(HashSet::new())),
             system_proxy_active: AtomicBool::new(false),
             tun_error: Mutex::new(None),
+            rulesets,
+            geo: AsyncMutex::new(None),
+            ruleset_warning: Mutex::new(None),
         }
+    }
+
+    /// Loads GeoIP / GeoSite databases from the cache directory (downloading them on first use).
+    /// Partial failures are tolerated: whichever database loaded is used, the rest is skipped
+    /// with a warning stored for the UI. Returns `None` when neither database is usable.
+    async fn geo_rules(&self) -> Option<Arc<GeoRules>> {
+        {
+            let guard = self.geo.lock().await;
+            if let Some(geo) = guard.as_ref() {
+                return Some(geo.clone());
+            }
+        }
+        let mut warnings: Vec<String> = Vec::new();
+        let geoip = match self.rulesets.load_geoip().await {
+            Ok(load) => {
+                if let Some(w) = load.warning {
+                    warnings.push(w);
+                }
+                tracing::info!(
+                    "GeoIP 规则集已加载（{} 个代码，来源：{}）",
+                    load.data.len(),
+                    if load.source == RulesetSource::Cache { "本地缓存" } else { "在线下载" }
+                );
+                Some(load.data)
+            }
+            Err(e) => {
+                warnings.push(format!("GeoIP 规则集不可用（geoip: 规则不生效）: {e}"));
+                None
+            }
+        };
+        let geosite = match self.rulesets.load_geosite().await {
+            Ok(load) => {
+                if let Some(w) = load.warning {
+                    warnings.push(w);
+                }
+                tracing::info!(
+                    "GeoSite 规则集已加载（{} 个代码，来源：{}）",
+                    load.data.len(),
+                    if load.source == RulesetSource::Cache { "本地缓存" } else { "在线下载" }
+                );
+                Some(load.data)
+            }
+            Err(e) => {
+                warnings.push(format!("GeoSite 规则集不可用（geosite: 规则不生效）: {e}"));
+                None
+            }
+        };
+        if geoip.is_none() && geosite.is_none() {
+            let msg = warnings.join("；");
+            tracing::warn!("{msg}");
+            *self.ruleset_warning.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+            return None;
+        }
+        *self.ruleset_warning.lock().unwrap_or_else(|e| e.into_inner()) =
+            if warnings.is_empty() { None } else { Some(warnings.join("；")) };
+        let rules = Arc::new(GeoRules::new(geoip, geosite));
+        *self.geo.lock().await = Some(rules.clone());
+        Some(rules)
+    }
+
+    fn ruleset_status(&self) -> RulesetStatus {
+        let geoip_path = self.rulesets.geoip_cache_path();
+        let geosite_path = self.rulesets.geosite_cache_path();
+        let geoip_size = fs::metadata(&geoip_path).map(|m| m.len()).unwrap_or(0);
+        let geosite_size = fs::metadata(&geosite_path).map(|m| m.len()).unwrap_or(0);
+        let mut status = RulesetStatus {
+            geoip_cached: geoip_size > 0,
+            geosite_cached: geosite_size > 0,
+            geoip_size,
+            geosite_size,
+            warning: self
+                .ruleset_warning
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            ..RulesetStatus::default()
+        };
+        if let Ok(guard) = self.geo.try_lock() {
+            if let Some(geo) = guard.as_ref() {
+                status.loaded = true;
+                status.geoip_codes = geo.geoip.as_ref().map(|db| db.len()).unwrap_or(0);
+                status.geosite_codes = geo.geosite.as_ref().map(|db| db.len()).unwrap_or(0);
+                status.geoip_cn = geo.has_geoip_code("cn");
+                status.geosite_cn = geo.has_geosite_code("cn");
+                status.geosite_gfw = geo.has_geosite_code("gfw");
+                status.geosite_ads = geo.has_geosite_code("category-ads-all");
+            }
+        }
+        status
     }
 
     fn save(&self) {
@@ -1348,9 +1465,28 @@ fn point_config_at_relay(config: &mut ProxyConfig, relay_port: u16) {
 
 /// Builds the full outbound for a node: preferred IP override → front chain relay (or DoH
 /// resolution) → ProxyOutbound → Trojan fallback → ProxyIP fallback.
+async fn geo_for_settings(state: &AppState, settings: &Settings) -> Option<Arc<GeoRules>> {
+    if !settings.routing_enabled || settings.routing_mode == ROUTING_MODE_GLOBAL {
+        return None;
+    }
+    let rules = parse_rules(&settings.routing_rules).ok()?;
+    if !uses_geo_rules(&rules) {
+        return None;
+    }
+    state.geo_rules().await
+}
+
 async fn prepare_node_outbound(
     node: &Node,
     settings: &Settings,
+) -> Result<PreparedOutbound, String> {
+    prepare_node_outbound_with_geo(node, settings, None).await
+}
+
+async fn prepare_node_outbound_with_geo(
+    node: &Node,
+    settings: &Settings,
+    geo: Option<Arc<GeoRules>>,
 ) -> Result<PreparedOutbound, String> {
     if !node.supported {
         return Err(node
@@ -1468,7 +1604,11 @@ async fn prepare_node_outbound(
             if routing_mode == ROUTING_MODE_BLACKLIST { "黑名单" } else { "绕过大陆" },
             if default_action == RouteAction::Direct { "直连" } else { "代理" }
         );
-        primary = Arc::new(RoutingOutbound::new_with_default(rules, primary, default_action));
+        let mut routing = RoutingOutbound::new_with_default(rules, primary, default_action);
+        if let Some(geo) = geo {
+            routing = routing.with_geo(geo);
+        }
+        primary = Arc::new(routing);
     }
     Ok(PreparedOutbound {
         outbound: primary,
@@ -1481,6 +1621,7 @@ async fn measure_node(
     node: &Node,
     settings: &Settings,
     timeout: Duration,
+    geo: Option<Arc<GeoRules>>,
 ) -> Result<u64, String> {
     let test_url = settings.test_url.as_str();
     let url = Url::parse(test_url).map_err(|e| format!("测速地址无效: {e}"))?;
@@ -1500,7 +1641,7 @@ async fn measure_node(
         path.push('?');
         path.push_str(query);
     }
-    let prepared = prepare_node_outbound(node, settings).await?;
+    let prepared = prepare_node_outbound_with_geo(node, settings, geo).await?;
     let outbound = &prepared.outbound;
     let target = TargetAddr::from_host_port(&host, port);
     let started = Instant::now();
@@ -1596,6 +1737,7 @@ async fn build_snapshot(state: &AppState) -> Snapshot {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone(),
+        ruleset: state.ruleset_status(),
     }
 }
 
@@ -1674,10 +1816,13 @@ async fn do_connect(
         tracing::error!("连接失败: {message}");
         return Err(message);
     }
-    let prepared = prepare_node_outbound(&node, &settings).await.map_err(|e| {
-        tracing::error!("{e}");
-        e
-    })?;
+    let geo = geo_for_settings(&state, &settings).await;
+    let prepared = prepare_node_outbound_with_geo(&node, &settings, geo)
+        .await
+        .map_err(|e| {
+            tracing::error!("{e}");
+            e
+        })?;
     let socks_outbound: Arc<dyn Outbound> = prepared.outbound.clone();
     let http_outbound: Arc<dyn Outbound> = prepared.outbound.clone();
     let relay = prepared.relay;
@@ -2232,6 +2377,7 @@ async fn test_nodes(
         return Err("没有可测速的节点".to_string());
     }
     let timeout = Duration::from_secs(settings.test_timeout_secs.clamp(1, 60));
+    let geo = geo_for_settings(&state, &settings).await;
     let semaphore = Arc::new(Semaphore::new(MAX_LATENCY_CONCURRENCY));
     let mut started = 0usize;
     for node in supported {
@@ -2245,10 +2391,11 @@ async fn test_nodes(
         let latency = state.latency.clone();
         let testing = state.testing.clone();
         let settings = settings.clone();
+        let geo = geo.clone();
         let semaphore = semaphore.clone();
         tokio::spawn(async move {
             let _permit = semaphore.acquire_owned().await.ok();
-            let result = measure_node(&node, &settings, timeout).await;
+            let result = measure_node(&node, &settings, timeout, geo).await;
             let entry = match result {
                 Ok(ms) => {
                     tracing::info!("节点「{}」延迟 {} ms", node.name, ms);
@@ -2339,6 +2486,57 @@ fn set_autostart(app: tauri::AppHandle, enabled: bool) -> Result<bool, String> {
         let _ = (app, enabled);
         Err("当前平台不支持开机自启设置".to_string())
     }
+}
+
+#[tauri::command]
+async fn update_rulesets(state: State<'_, AppState>) -> Result<Snapshot, String> {
+    tracing::info!("正在更新 GeoIP / GeoSite 规则集…");
+    let geoip_result = state.rulesets.refresh_geoip().await;
+    let geosite_result = state.rulesets.refresh_geosite().await;
+    let mut warnings: Vec<String> = Vec::new();
+    let geoip = match geoip_result {
+        Ok(load) => {
+            if let Some(w) = load.warning {
+                warnings.push(w);
+            }
+            tracing::info!(
+                "GeoIP 规则集已更新（{} 个代码，来源：{}）",
+                load.data.len(),
+                if load.source == RulesetSource::Cache { "本地缓存回退" } else { "在线下载" }
+            );
+            Some(load.data)
+        }
+        Err(e) => {
+            warnings.push(format!("GeoIP 规则集更新失败: {e}"));
+            None
+        }
+    };
+    let geosite = match geosite_result {
+        Ok(load) => {
+            if let Some(w) = load.warning {
+                warnings.push(w);
+            }
+            tracing::info!(
+                "GeoSite 规则集已更新（{} 个代码，来源：{}）",
+                load.data.len(),
+                if load.source == RulesetSource::Cache { "本地缓存回退" } else { "在线下载" }
+            );
+            Some(load.data)
+        }
+        Err(e) => {
+            warnings.push(format!("GeoSite 规则集更新失败: {e}"));
+            None
+        }
+    };
+    if geoip.is_some() || geosite.is_some() {
+        *state.geo.lock().await = Some(Arc::new(GeoRules::new(geoip, geosite)));
+    }
+    *state.ruleset_warning.lock().unwrap_or_else(|e| e.into_inner()) =
+        if warnings.is_empty() { None } else { Some(warnings.join("；")) };
+    for w in &warnings {
+        tracing::warn!("{w}");
+    }
+    Ok(build_snapshot(&state).await)
 }
 
 #[tauri::command]
@@ -2574,6 +2772,7 @@ pub fn run() {
             parse_preferred_ips,
             set_node_preferred_ip,
             test_doh,
+            update_rulesets,
             preview_routing_rules
         ])
         .build(tauri::generate_context!())
