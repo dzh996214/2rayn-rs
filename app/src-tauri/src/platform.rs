@@ -325,6 +325,7 @@ pub mod sysproxy {
         ]
     }
 
+    #[cfg(target_os = "linux")]
     fn kde_bin() -> Option<&'static str> {
         if which("kwriteconfig6") {
             Some("kwriteconfig6")
@@ -733,6 +734,7 @@ pub fn clear_system_proxy(state: &crate::AppState) {
 // ---------------------------------------------------------------------------
 
 pub mod autostart {
+    #[cfg(target_os = "linux")]
     use super::*;
 
     #[cfg(target_os = "linux")]
@@ -799,8 +801,8 @@ mod autostart_win {
         Ok(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(VALUE))
     }
 
-    pub fn set(enabled: bool, exe: &str) -> Result<(), String> {
-        if enabled {
+    pub fn set(on: bool, exe: &str) -> Result<(), String> {
+        if on {
             let data = command_line(exe);
             let out = reg(&["add", RUN_KEY, "/v", VALUE, "/t", "REG_SZ", "/d", &data, "/f"])?;
             if out.status.success() {
