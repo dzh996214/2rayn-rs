@@ -14,6 +14,7 @@ import {
   SubSettingDialog,
 } from "./dialogs";
 import { OptionSettingDialog, RoutingSettingDialog } from "./settingDialogs";
+import { BackupDialog, ConnectionsDialog, TrafficHistoryDialog } from "./statsDialogs";
 import {
   DEFAULT_FONT_SIZE,
   FONT_SIZE_LABELS,
@@ -32,6 +33,9 @@ type DialogState =
   | { kind: "routingSetting" }
   | { kind: "optionSetting" }
   | { kind: "dnsSetting" }
+  | { kind: "backup" }
+  | { kind: "connections" }
+  | { kind: "traffic" }
   | { kind: "qr"; title: string; text: string }
   | { kind: "checkUpdate" }
   | { kind: "confirm"; title: string; text: string; onYes: () => void }
@@ -84,6 +88,9 @@ function snapshotKey(s: Snapshot): string {
     JSON.stringify(s.latency),
     JSON.stringify(s.traffic),
     JSON.stringify(s.node_traffic),
+    JSON.stringify(s.traffic_history),
+    JSON.stringify(s.speed),
+    JSON.stringify(s.connections),
   ].join("|");
 }
 
@@ -478,8 +485,17 @@ export default function App() {
       {
         key: "subUpdateProxy",
         label: t("更新全部订阅 (通过代理)"),
-        disabled: true,
-        title: t("当前版本订阅更新始终直连"),
+        disabled: !snap.connected,
+        title: snap.connected ? t("通过当前活动节点拉取全部订阅") : t("请先连接节点"),
+        onClick: async () => {
+          try {
+            const msg = await api.updateAllSubscriptionsViaProxy();
+            toast("ok", msg);
+          } catch (e) {
+            toast("err", errorText(e));
+          }
+          await refresh();
+        },
       },
       {
         key: "subGroupUpdate",
@@ -501,8 +517,22 @@ export default function App() {
       {
         key: "subGroupUpdateProxy",
         label: t("更新当前订阅 (通过代理)"),
-        disabled: true,
-        title: t("当前版本订阅更新始终直连"),
+        disabled: !hasSelectionSub || !snap.connected,
+        title: !hasSelectionSub
+          ? t("请先选择一个订阅分组")
+          : snap.connected
+            ? t("通过当前活动节点拉取当前订阅")
+            : t("请先连接节点"),
+        onClick: async () => {
+          if (!hasSelectionSub) return;
+          try {
+            await api.updateSubscriptionViaProxy(selectedSub);
+            toast("ok", t("当前订阅已更新（通过代理）"));
+          } catch (e) {
+            toast("err", errorText(e));
+          }
+          await refresh();
+        },
       },
       { key: "sep2", separator: true },
       { key: "workflow", label: t("订阅更新工作流"), disabled: true, title: t("当前版本不支持") },
@@ -564,6 +594,16 @@ export default function App() {
           ]
         : []),
       {
+        key: "connections",
+        label: `连接列表 (${snap.connections.length})`,
+        onClick: () => setDialog({ kind: "connections" }),
+      },
+      {
+        key: "traffic",
+        label: "流量统计（今日 / 最近 7 天）",
+        onClick: () => setDialog({ kind: "traffic" }),
+      },
+      {
         key: "clearStats",
         label: t("清除所有服务统计数据"),
         icon: "Clear",
@@ -585,14 +625,7 @@ export default function App() {
         key: "backup",
         label: t("备份和还原"),
         icon: "Save",
-        onClick: () =>
-          setDialog({
-            kind: "info",
-            title: t("备份和还原"),
-            text: t(
-              "当前版本暂未实现备份和还原。\n配置文件位于应用数据目录的 store.json，可通过「设置 → 打开存储所在的位置」查看。",
-            ),
-          }),
+        onClick: () => setDialog({ kind: "backup" }),
       },
       {
         key: "openDir",
@@ -952,6 +985,15 @@ export default function App() {
           )}
           {dialog.kind === "dnsSetting" && (
             <DnsSettingDialog snap={snap} onClose={() => setDialog(null)} refresh={refresh} toast={toast} />
+          )}
+          {dialog.kind === "backup" && (
+            <BackupDialog refresh={refresh} toast={toast} onClose={() => setDialog(null)} />
+          )}
+          {dialog.kind === "connections" && (
+            <ConnectionsDialog snap={snap} refresh={refresh} toast={toast} onClose={() => setDialog(null)} />
+          )}
+          {dialog.kind === "traffic" && (
+            <TrafficHistoryDialog snap={snap} onClose={() => setDialog(null)} />
           )}
           {dialog.kind === "qr" && (
             <QrDialog text={dialog.text} title={dialog.title} onClose={() => setDialog(null)} toast={toast} />

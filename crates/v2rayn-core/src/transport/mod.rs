@@ -22,7 +22,7 @@ pub use ss::{
 pub use stream::{connect_tcp, StreamTransport};
 pub use tls::{
     build_client_tls_config, build_client_tls_config_options, build_client_tls_config_with_ech,
-    connect_tls, ensure_crypto_provider,
+    connect_tls, ensure_crypto_provider, tls_over_transport, transport_into_stream,
 };
 pub use ws::{
     decode_early_data, encode_early_data_header, valid_early_data, ws_connect, WsConnectOptions,

@@ -109,6 +109,7 @@ interface Row {
   delayVal: string;
   testing: boolean;
   speedVal: string;
+  speedTitle: string;
   ipInfo: string;
   todayUp: string;
   todayDown: string;
@@ -122,6 +123,7 @@ function buildRow(
   subNames: Map<string, string>,
 ): Row {
   const lat = snap.latency[node.id];
+  const speed = snap.speed?.[node.id];
   const traffic = snap.node_traffic[node.id];
   const testing = snap.testing.includes(node.id);
   const delayFailed = !!lat && (!lat.ok || lat.ms == null || lat.ms === 0);
@@ -141,7 +143,12 @@ function buildRow(
     delayFailed,
     delayVal,
     testing,
-    speedVal: "",
+    speedVal: speed ? (speed.ok && speed.mbps != null ? speed.mbps.toFixed(2) : "0") : "",
+    speedTitle: speed
+      ? speed.ok
+        ? `下载 ${humanBytes(speed.bytes)} / ${speed.elapsed_ms} ms`
+        : speed.error ?? "测速失败"
+      : "",
     ipInfo: node.preferred_ip ? `${node.preferred_ip}` : "",
     todayUp: humanBytes(traffic?.today_up ?? 0),
     todayDown: humanBytes(traffic?.today_down ?? 0),
@@ -366,6 +373,46 @@ export function ProfilesView({
     [refresh, toast],
   );
 
+  const testSpeed = useCallback(
+    async (ids: string[]) => {
+      try {
+        const count = await api.testSpeed(ids);
+        await refresh();
+        toast("info", `开始速度测试 ${count} 个节点`);
+      } catch (e) {
+        toast("err", errorText(e));
+      }
+    },
+    [refresh, toast],
+  );
+
+  const testUdp = useCallback(
+    async (ids: string[]) => {
+      try {
+        const count = await api.testUdp(ids);
+        await refresh();
+        toast("info", `开始 UDP 延迟测试 ${count} 个节点`);
+      } catch (e) {
+        toast("err", errorText(e));
+      }
+    },
+    [refresh, toast],
+  );
+
+  const copyInnerShareLinks = useCallback(
+    async (ids: string[]) => {
+      if (ids.length === 0) return;
+      try {
+        const text = await api.exportInnerLinks(ids);
+        const ok = await copyText(text);
+        toast(ok ? "ok" : "err", ok ? "已复制 v2rayN 内部分享链接至剪贴板" : "复制到剪贴板失败");
+      } catch (e) {
+        toast("err", errorText(e));
+      }
+    },
+    [toast],
+  );
+
   const targetIds = useCallback(
     (preferred?: string[]) => {
       if (preferred && preferred.length > 0) return preferred;
@@ -543,15 +590,15 @@ export function ProfilesView({
           label: t("测试速度 (多选)"),
           icon: "Wifi",
           shortcut: "Ctrl+T",
-          disabled: true,
-          title: t("当前版本暂不支持测速"),
+          disabled: !anySelected,
+          onClick: () => void testSpeed(ids),
         },
         {
           key: "udp",
           label: t("测试 UDP 延迟 (多选)"),
           icon: "Wifi",
-          disabled: true,
-          title: t("当前版本暂不支持 UDP 测试"),
+          disabled: !anySelected,
+          onClick: () => void testUdp(ids),
         },
         {
           key: "sortResult",
@@ -626,8 +673,7 @@ export function ProfilesView({
             {
               key: "inner",
               label: t("导出 v2rayN 内部分享链接至剪贴板 (多选)"),
-              disabled: true,
-              title: t("当前版本暂不支持"),
+              onClick: () => void copyInnerShareLinks(ids),
             },
           ],
         },
@@ -661,11 +707,14 @@ export function ProfilesView({
       sortByDelay,
       testTcping,
       testRealPing,
+      testSpeed,
+      testUdp,
       moveNode,
       onShare,
       exportFullConfig,
       copyShareLinks,
       t,
+      copyInnerShareLinks,
     ],
   );
 
@@ -742,6 +791,10 @@ export function ProfilesView({
         case "r":
           e.preventDefault();
           if (ids.length) void testRealPing(ids);
+          break;
+        case "t":
+          e.preventDefault();
+          if (ids.length) void testSpeed(ids);
           break;
         case "e":
           e.preventDefault();
@@ -937,7 +990,11 @@ export function ProfilesView({
           </td>
         );
       case "speed":
-        return <td key={key}>{row.speedVal}</td>;
+        return (
+          <td key={key} title={row.speedTitle}>
+            {row.speedVal}
+          </td>
+        );
       case "ipInfo":
         return (
           <td key={key} title={row.ipInfo}>
@@ -980,6 +1037,11 @@ export function ProfilesView({
   const renderedRows = virtualized ? visibleRows.slice(firstVisible, lastVisible) : visibleRows;
   const topSpacer = firstVisible * ROW_HEIGHT;
   const bottomSpacer = (visibleRows.length - lastVisible) * ROW_HEIGHT;
+
+  const testAllVisibleSpeed = () => {
+    if (visibleRows.length === 0) return;
+    void testSpeed(visibleRows.map((r) => r.node.id));
+  };
 
   return (
     <div className="profiles">
@@ -1098,6 +1160,14 @@ export function ProfilesView({
           onClick={testAllVisibleTcping}
         >
           <Icon name="building_ping" />
+        </button>
+        <button
+          type="button"
+          className="icon-btn"
+          title="测速（多线程下载测速，Ctrl+T）"
+          onClick={testAllVisibleSpeed}
+        >
+          <Icon name="Download" />
         </button>
       </div>
 

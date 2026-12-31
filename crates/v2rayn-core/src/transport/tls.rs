@@ -1,10 +1,11 @@
 use std::sync::{Arc, OnceLock};
 
 use rustls::{ClientConfig, RootCertStore};
-use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 use crate::error::{Error, Result};
+
+use super::{AsyncStream, BoxedTransport, TransportRead, TransportWrite};
 
 #[allow(deprecated)]
 pub fn ensure_crypto_provider() {
@@ -142,19 +143,85 @@ pub fn build_client_tls_config_options(
     Ok(Arc::new(config))
 }
 
-pub async fn connect_tls(
-    tcp: TcpStream,
+pub async fn connect_tls<S>(
+    stream: S,
     sni: &str,
     config: Arc<ClientConfig>,
-) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
+) -> Result<tokio_rustls::client::TlsStream<S>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let server_name = rustls::pki_types::ServerName::try_from(sni.to_string())
         .map_err(|e| Error::Tls(format!("invalid sni {sni}: {e}")))?;
     let connector = TlsConnector::from(config);
     let stream = connector
-        .connect(server_name, tcp)
+        .connect(server_name, stream)
         .await
         .map_err(|e| Error::Tls(format!("handshake failed: {e}")))?;
     Ok(stream)
+}
+
+/// Bridges a message-based [`BoxedTransport`] into a byte stream (`AsyncRead` + `AsyncWrite`).
+pub fn transport_into_stream(transport: BoxedTransport) -> Box<dyn AsyncStream> {
+    let (local, remote) = tokio::io::duplex(256 * 1024);
+    tokio::spawn(bridge_transport(transport, remote));
+    Box::new(local)
+}
+
+/// Runs a TLS client handshake over an established proxy tunnel transport.
+pub async fn tls_over_transport(
+    transport: BoxedTransport,
+    sni: &str,
+    config: Arc<ClientConfig>,
+) -> Result<Box<dyn AsyncStream>> {
+    let local = transport_into_stream(transport);
+    let tls = connect_tls(local, sni, config).await?;
+    Ok(Box::new(tls))
+}
+
+async fn bridge_transport(transport: BoxedTransport, remote: tokio::io::DuplexStream) {
+    use bytes::Bytes;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (mut reader, mut writer) = transport.split();
+    let (mut lr, mut lw) = tokio::io::split(remote);
+    let c2s = async {
+        let mut buf = vec![0u8; 32 * 1024];
+        loop {
+            match lr.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if writer
+                        .send(Bytes::copy_from_slice(&buf[..n]))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = writer.close().await;
+    };
+    let s2c = async {
+        loop {
+            match reader.recv().await {
+                Ok(Some(chunk)) => {
+                    if lw.write_all(&chunk).await.is_err() {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        let _ = lw.shutdown().await;
+    };
+    tokio::pin!(c2s);
+    tokio::pin!(s2c);
+    tokio::select! {
+        _ = &mut c2s => {}
+        _ = &mut s2c => {}
+    }
 }
 
 #[cfg(test)]
