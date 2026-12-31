@@ -1191,3 +1191,432 @@ select.tbx {
   background: var(--danger-light);
   color: var(--danger);
 }
+
+/* ============================================================
+   Proportional UI scale
+   ------------------------------------------------------------
+   Every dimension below derives from --font-size (base 12px),
+   so changing the font size in 设置 → 字体大小 scales the whole
+   layout (menu bar, toolbar, grid rows/columns, status bar, log
+   panel, dialogs) in proportion. Kept as one override block at
+   the end of the file so concurrent layout edits above merge cleanly.
+   --u = 1 base pixel at the default 12px font size.
+   ============================================================ */
+:root {
+  --font-size: 12px;
+  --u: calc(var(--font-size) / 12);
+  --fs-sm: calc(var(--font-size) * 0.92);
+  --fs-xs: calc(var(--font-size) * 0.84);
+  --ctl-h: calc(26 * var(--u));
+  --row-h: calc(26 * var(--u));
+  --icon: calc(15 * var(--u));
+  --icon-sm: calc(12 * var(--u));
+  --radius-sm: calc(3 * var(--u));
+  --radius: calc(4 * var(--u));
+  --radius-lg: calc(6 * var(--u));
+  --sb-size: calc(8 * var(--u));
+}
+
+body {
+  line-height: 1.4;
+}
+
+::-webkit-scrollbar {
+  width: var(--sb-size);
+  height: var(--sb-size);
+}
+::-webkit-scrollbar-thumb {
+  border-radius: calc(4 * var(--u));
+  border: calc(2 * var(--u)) solid transparent;
+}
+::-webkit-scrollbar-thumb:hover {
+  border: calc(2 * var(--u)) solid transparent;
+}
+
+/* ---------- top bar & menus ---------- */
+.topbar {
+  margin: calc(3 * var(--u)) calc(4 * var(--u)) 0;
+}
+.menu-bar {
+  margin: 0 calc(2 * var(--u));
+}
+.menu-trigger {
+  height: var(--ctl-h);
+  padding: 0 calc(8 * var(--u));
+  border-radius: var(--radius);
+}
+.theme-btn-wrap {
+  margin: 0 calc(2 * var(--u));
+}
+
+.menu-pop {
+  min-width: calc(168 * var(--u));
+  padding: calc(3 * var(--u));
+  border-radius: var(--radius-lg);
+}
+.menu-row {
+  height: var(--ctl-h);
+  padding: 0 calc(8 * var(--u));
+  border-radius: var(--radius);
+}
+.menu-row .shortcut {
+  padding-left: calc(20 * var(--u));
+  font-size: var(--fs-sm);
+}
+.menu-row .sub-arrow {
+  padding-left: calc(16 * var(--u));
+}
+.menu-sep {
+  margin: calc(3 * var(--u)) 0;
+}
+.menu-check {
+  width: calc(14 * var(--u));
+  margin-right: calc(4 * var(--u));
+}
+
+/* ---------- icons, buttons, inputs, combo ---------- */
+.icon {
+  width: var(--icon);
+  height: var(--icon);
+}
+.icon.sm {
+  width: var(--icon-sm);
+  height: var(--icon-sm);
+}
+.icon-btn {
+  width: var(--ctl-h);
+  height: var(--ctl-h);
+  min-width: var(--ctl-h);
+  border-radius: var(--radius);
+}
+.btn {
+  height: var(--ctl-h);
+  padding: 0 calc(12 * var(--u));
+  border-radius: var(--radius);
+  gap: calc(5 * var(--u));
+}
+.btn-link {
+  padding: 0 calc(3 * var(--u));
+}
+.tbx {
+  height: var(--ctl-h);
+  padding: 0 calc(8 * var(--u));
+  border-radius: var(--radius);
+}
+textarea.tbx {
+  padding: calc(5 * var(--u)) calc(8 * var(--u));
+  line-height: 1.45;
+}
+select.tbx {
+  padding-right: calc(5 * var(--u));
+}
+
+.combo {
+  height: var(--ctl-h);
+  padding: 0 calc(4 * var(--u)) 0 calc(8 * var(--u));
+  gap: calc(3 * var(--u));
+  border-radius: var(--radius);
+}
+.combo-pop {
+  padding: calc(3 * var(--u));
+  border-radius: var(--radius-lg);
+}
+.combo-option {
+  height: var(--ctl-h);
+  padding: 0 calc(8 * var(--u));
+  gap: calc(4 * var(--u));
+  border-radius: var(--radius);
+}
+
+.switch {
+  width: calc(30 * var(--u));
+  height: calc(16 * var(--u));
+  border-radius: calc(8 * var(--u));
+}
+.switch::after {
+  top: calc(2 * var(--u));
+  left: calc(2 * var(--u));
+  width: calc(12 * var(--u));
+  height: calc(12 * var(--u));
+  transition: transform 0.15s;
+}
+.switch.on::after {
+  left: calc(2 * var(--u));
+  transform: translateX(calc(14 * var(--u)));
+}
+
+/* ---------- split & profiles ---------- */
+.splitter {
+  width: calc(6 * var(--u));
+}
+.main-area.vertical > .splitter {
+  height: calc(6 * var(--u));
+}
+
+.profiles {
+  margin: calc(2 * var(--u)) calc(3 * var(--u));
+}
+.profiles-toolbar {
+  margin: calc(2 * var(--u)) calc(1 * var(--u));
+}
+.profiles-toolbar > * {
+  margin: 0 calc(3 * var(--u));
+}
+.group-chips {
+  margin: 0 calc(2 * var(--u));
+}
+.group-chip {
+  height: var(--ctl-h);
+  padding: 0 calc(10 * var(--u));
+  margin: 0 calc(2 * var(--u));
+  border-radius: var(--radius);
+}
+
+.grid-wrap {
+  margin: calc(2 * var(--u)) calc(3 * var(--u));
+}
+.grid th,
+.grid td {
+  height: var(--row-h);
+  padding: 0 calc(6 * var(--u));
+}
+.grid th {
+  padding: 0 calc(3 * var(--u)) 0 calc(6 * var(--u));
+}
+.grid th.corner,
+.grid td.rownum {
+  width: calc(38 * var(--u));
+  min-width: calc(38 * var(--u));
+  max-width: calc(38 * var(--u));
+}
+.grid td.rownum {
+  font-size: var(--fs-sm);
+}
+.grid td.delay {
+  padding-right: calc(8 * var(--u));
+}
+.th-inner {
+  gap: calc(2 * var(--u));
+}
+.filter-btn {
+  width: calc(18 * var(--u));
+  height: calc(18 * var(--u));
+  border-radius: var(--radius-sm);
+}
+.sort-mark {
+  font-size: var(--fs-xs);
+  margin-left: calc(1 * var(--u));
+}
+.remarks-cell {
+  gap: calc(3 * var(--u));
+}
+.tag {
+  height: calc(18 * var(--u));
+  padding: 0 calc(5 * var(--u));
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-xs);
+}
+.unsupported-dot {
+  font-size: var(--fs-sm);
+}
+.empty-grid {
+  padding: calc(16 * var(--u));
+}
+
+.col-filter {
+  width: calc(236 * var(--u));
+  padding: calc(6 * var(--u));
+  border-radius: var(--radius-lg);
+}
+.cf-title {
+  margin-bottom: calc(6 * var(--u));
+}
+.cf-list {
+  max-height: calc(260 * var(--u));
+}
+.cf-row {
+  gap: calc(5 * var(--u));
+  height: calc(24 * var(--u));
+  padding: 0 calc(3 * var(--u));
+  border-radius: var(--radius);
+}
+.cf-count {
+  font-size: var(--fs-sm);
+}
+
+/* ---------- msg (log) view ---------- */
+.msg {
+  margin: calc(2 * var(--u)) calc(3 * var(--u));
+}
+.msg-toolbar {
+  margin: calc(2 * var(--u));
+}
+.msg-toolbar > * {
+  margin: 0 calc(4 * var(--u));
+}
+.msg-text {
+  margin: calc(3 * var(--u)) calc(4 * var(--u));
+  padding: calc(5 * var(--u)) calc(8 * var(--u));
+  border-radius: var(--radius);
+  font-size: var(--font-size);
+  line-height: 1.5;
+}
+
+/* ---------- status bar ---------- */
+.statusbar {
+  margin: calc(2 * var(--u)) calc(6 * var(--u)) calc(4 * var(--u));
+  min-height: 0;
+}
+.sb-group {
+  margin: 0 calc(5 * var(--u));
+}
+.sb-line {
+  line-height: 1.4;
+}
+.sb-inline {
+  margin: 0 calc(5 * var(--u));
+  gap: calc(5 * var(--u));
+}
+.sb-speed {
+  margin: 0 calc(5 * var(--u));
+}
+
+/* ---------- dialogs & forms ---------- */
+.dialog {
+  border-radius: var(--radius-lg);
+}
+.dialog-titlebar {
+  height: calc(34 * var(--u));
+  padding: 0 calc(4 * var(--u)) 0 calc(12 * var(--u));
+  gap: calc(6 * var(--u));
+}
+.dialog-body {
+  padding: calc(12 * var(--u));
+}
+.dialog-footer {
+  gap: calc(6 * var(--u));
+  padding: calc(8 * var(--u)) calc(12 * var(--u));
+}
+.dialog-footer .hint {
+  font-size: var(--fs-sm);
+}
+.tabs {
+  gap: calc(2 * var(--u));
+  margin-bottom: calc(10 * var(--u));
+}
+.tab {
+  padding: calc(6 * var(--u)) calc(10 * var(--u));
+}
+.form-row {
+  gap: calc(8 * var(--u));
+  margin-bottom: calc(8 * var(--u));
+}
+.form-label {
+  width: calc(144 * var(--u));
+  line-height: 1.35;
+  padding: calc(3 * var(--u)) 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.form-row.top .form-label {
+  line-height: 1.35;
+  padding-top: calc(5 * var(--u));
+}
+.form-control {
+  gap: calc(6 * var(--u));
+}
+.form-hint {
+  font-size: var(--fs-sm);
+  margin: calc(-3 * var(--u)) 0 calc(8 * var(--u)) calc(152 * var(--u));
+}
+.form-grid {
+  column-gap: calc(12 * var(--u));
+}
+.form-grid .form-row .form-label {
+  width: calc(120 * var(--u));
+}
+.form-grid .form-hint {
+  margin-left: calc(128 * var(--u));
+}
+.section-title {
+  margin: calc(4 * var(--u)) 0 calc(8 * var(--u));
+}
+.card {
+  border-radius: var(--radius-lg);
+  padding: calc(10 * var(--u));
+  margin-bottom: calc(10 * var(--u));
+}
+.card-title {
+  margin-bottom: calc(6 * var(--u));
+}
+.small {
+  font-size: var(--fs-sm);
+}
+.row {
+  gap: calc(6 * var(--u));
+}
+.badge {
+  height: calc(18 * var(--u));
+  padding: 0 calc(5 * var(--u));
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-xs);
+}
+.notice {
+  border-radius: var(--radius);
+  padding: calc(6 * var(--u)) calc(8 * var(--u));
+  font-size: var(--fs-sm);
+  line-height: 1.5;
+  margin-bottom: calc(8 * var(--u));
+}
+.table-simple th,
+.table-simple td {
+  padding: calc(5 * var(--u)) calc(6 * var(--u));
+  font-size: var(--fs-sm);
+}
+.qr-box {
+  padding: calc(10 * var(--u));
+  border-radius: var(--radius-lg);
+}
+.qr-box svg {
+  width: calc(220 * var(--u));
+  height: calc(220 * var(--u));
+}
+
+/* ---------- toast & misc ---------- */
+.toast-stack {
+  top: calc(34 * var(--u));
+  right: calc(12 * var(--u));
+  gap: calc(6 * var(--u));
+}
+.toast {
+  padding: calc(8 * var(--u)) calc(12 * var(--u));
+  max-width: calc(380 * var(--u));
+  font-size: var(--fs-sm);
+  border-radius: var(--radius-lg);
+  gap: calc(6 * var(--u));
+}
+.checkbox {
+  gap: calc(4 * var(--u));
+}
+.radio {
+  gap: calc(4 * var(--u));
+  margin-right: calc(10 * var(--u));
+}
+.rules-list {
+  max-height: calc(300 * var(--u));
+  border-radius: var(--radius);
+}
+.rule-row {
+  gap: calc(6 * var(--u));
+  height: var(--ctl-h);
+  padding: 0 calc(6 * var(--u));
+  font-size: var(--fs-sm);
+}
+.rule-kind {
+  min-width: calc(68 * var(--u));
+}
+.rule-action {
+  padding: 0 calc(5 * var(--u));
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-xs);
+}
