@@ -16,8 +16,10 @@ use tauri::{Manager, State};
 use tokio::sync::{oneshot, Semaphore, Mutex as AsyncMutex};
 use url::Url;
 use v2rayn_core::outbound::Outbound;
+use v2rayn_core::proxy::{ProtocolConfig, ProxyConfig, TransportKind};
 use v2rayn_core::{
-    parse_share_link, ProxyOutbound, Socks5Auth, Socks5Server, TargetAddr,
+    parse_share_link, parse_subscription_lenient, ProxyOutbound, Socks5Auth, Socks5Server,
+    SubscriptionFormat, TargetAddr,
 };
 
 pub mod http_inbound;
@@ -64,6 +66,12 @@ pub struct Node {
     pub name: String,
     pub link: String,
     pub protocol: String,
+    #[serde(default = "default_transport")]
+    pub transport: String,
+    #[serde(default)]
+    pub cipher: Option<String>,
+    #[serde(default)]
+    pub ech: Option<String>,
     pub server: String,
     pub port: u16,
     pub tls: bool,
@@ -79,6 +87,10 @@ pub struct Node {
 
 fn default_listen_port() -> u16 {
     DEFAULT_LISTEN_PORT
+}
+
+fn default_transport() -> String {
+    "ws".to_string()
 }
 
 fn default_test_url() -> String {
@@ -569,6 +581,9 @@ fn unsupported_node(
         name: display,
         link: link.to_string(),
         protocol: protocol.to_string(),
+        transport: default_transport(),
+        cipher: None,
+        ech: None,
         server,
         port,
         tls,
@@ -579,6 +594,153 @@ fn unsupported_node(
         supported: false,
         error: Some(error),
         source,
+    }
+}
+
+fn protocol_name(protocol: &ProtocolConfig) -> &'static str {
+    match protocol {
+        ProtocolConfig::Vless { .. } => "vless",
+        ProtocolConfig::Trojan { .. } => "trojan",
+        ProtocolConfig::Shadowsocks { .. } => "ss",
+    }
+}
+
+fn transport_name(transport: TransportKind) -> &'static str {
+    match transport {
+        TransportKind::Ws => "ws",
+        TransportKind::Xhttp => "xhttp",
+        TransportKind::Grpc => "grpc",
+    }
+}
+
+fn cipher_name(protocol: &ProtocolConfig) -> Option<String> {
+    match protocol {
+        ProtocolConfig::Shadowsocks { method, .. } => Some(method.name().to_string()),
+        _ => None,
+    }
+}
+
+fn ech_label(cfg: &ProxyConfig) -> Option<String> {
+    cfg.ech.as_ref().map(|ech| match &ech.sni {
+        Some(sni) => format!("{sni}+{}", ech.doh),
+        None => ech.doh.clone(),
+    })
+}
+
+fn node_from_config(cfg: &ProxyConfig, link: String, name: String, source: Option<String>) -> Node {
+    let display_path = match cfg.transport {
+        TransportKind::Ws => cfg.ws_request_path().0,
+        _ => cfg.ws_path.clone(),
+    };
+    Node {
+        id: hash_id(&link),
+        name: if name.trim().is_empty() {
+            format!("{}:{}", cfg.server, cfg.port)
+        } else {
+            name.trim().to_string()
+        },
+        link,
+        protocol: protocol_name(&cfg.protocol).to_string(),
+        transport: transport_name(cfg.transport).to_string(),
+        cipher: cipher_name(&cfg.protocol),
+        ech: ech_label(cfg),
+        server: cfg.server.clone(),
+        port: cfg.port,
+        tls: cfg.tls,
+        sni: cfg.sni.clone(),
+        ws_path: display_path,
+        ws_host: cfg.ws_host.clone(),
+        early_data: cfg.early_data,
+        supported: true,
+        error: None,
+        source,
+    }
+}
+
+fn encode_param(value: &str) -> String {
+    percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC).to_string()
+}
+
+/// Rebuilds a share link from a parsed ProxyConfig so subscription entries
+/// (Clash / Surge / sing-box / Shadowrocket) can be stored and re-parsed at connect time.
+fn link_from_config(cfg: &ProxyConfig, name: &str) -> String {
+    let host = if cfg.server.contains(':') && !cfg.server.starts_with('[') {
+        format!("[{}]", cfg.server)
+    } else {
+        cfg.server.clone()
+    };
+    let mut params: Vec<(String, String)> = Vec::new();
+    match &cfg.protocol {
+        ProtocolConfig::Vless { .. } => {
+            params.push(("encryption".into(), "none".into()));
+        }
+        ProtocolConfig::Trojan { .. } | ProtocolConfig::Shadowsocks { .. } => {}
+    }
+    let is_ss = matches!(cfg.protocol, ProtocolConfig::Shadowsocks { .. });
+    params.push((
+        "security".into(),
+        if cfg.tls { "tls" } else { "none" }.into(),
+    ));
+    if !is_ss {
+        params.push(("type".into(), transport_name(cfg.transport).into()));
+    }
+    match cfg.transport {
+        TransportKind::Ws => {
+            params.push(("path".into(), cfg.ws_path.clone()));
+            if let Some(host) = &cfg.ws_host {
+                params.push(("host".into(), host.clone()));
+            }
+            if let Some(ed) = cfg.early_data {
+                if ed > 0 {
+                    params.push(("ed".into(), ed.to_string()));
+                }
+            }
+        }
+        TransportKind::Xhttp => {
+            params.push(("path".into(), cfg.ws_path.clone()));
+            if let Some(host) = &cfg.ws_host {
+                params.push(("host".into(), host.clone()));
+            }
+        }
+        TransportKind::Grpc => {
+            params.push(("servicename".into(), cfg.ws_path.clone()));
+            if let Some(authority) = &cfg.ws_host {
+                params.push(("authority".into(), authority.clone()));
+            }
+        }
+    }
+    if let Some(sni) = &cfg.sni {
+        params.push(("sni".into(), sni.clone()));
+    }
+    if !cfg.alpn.is_empty() {
+        params.push(("alpn".into(), cfg.alpn.join(",")));
+    }
+    if let Some(ech) = &cfg.ech {
+        let value = match &ech.sni {
+            Some(sni) => format!("{sni}+{}", ech.doh),
+            None => ech.doh.clone(),
+        };
+        params.push(("ech".into(), value));
+    }
+    let query = params
+        .iter()
+        .map(|(k, v)| format!("{}={}", k, encode_param(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+    let fragment = encode_param(name);
+    match &cfg.protocol {
+        ProtocolConfig::Vless { uuid } => {
+            format!("vless://{uuid}@{host}:{}?{query}#{fragment}", cfg.port)
+        }
+        ProtocolConfig::Trojan { password } => format!(
+            "trojan://{}@{host}:{}?{query}#{fragment}",
+            encode_param(password),
+            cfg.port
+        ),
+        ProtocolConfig::Shadowsocks { password, method } => {
+            let userinfo = STANDARD.encode(format!("{}:{}", method.name(), password));
+            format!("ss://{userinfo}@{host}:{}?{query}#{fragment}", cfg.port)
+        }
     }
 }
 
@@ -606,28 +768,12 @@ fn node_from_link(link: &str, source: Option<String>) -> Node {
     }
     match parse_share_link(link) {
         Ok(cfg) => {
-            let (ws_path, _) = cfg.ws_request_path();
             let name = if fragment.trim().is_empty() {
                 format!("{}:{}", cfg.server, cfg.port)
             } else {
                 fragment.trim().to_string()
             };
-            Node {
-                id,
-                name,
-                link: link.to_string(),
-                protocol: scheme,
-                server: cfg.server,
-                port: cfg.port,
-                tls: cfg.tls,
-                sni: cfg.sni,
-                ws_path,
-                ws_host: cfg.ws_host,
-                early_data: cfg.early_data,
-                supported: true,
-                error: None,
-                source,
-            }
+            node_from_config(&cfg, link.to_string(), name, source)
         }
         Err(e) => {
             let mut name = fragment;
@@ -664,7 +810,34 @@ fn node_from_link(link: &str, source: Option<String>) -> Node {
     }
 }
 
-fn apply_import(state: &AppState, links: Vec<String>, source: Option<String>) -> ImportResult {
+fn parse_import_text(text: &str, source: Option<String>) -> (Vec<Node>, Vec<String>) {
+    let trimmed = text.trim_start_matches('\u{feff}').trim();
+    let structured = trimmed.starts_with('{')
+        || trimmed.lines().any(|line| {
+            let t = line.trim();
+            t.starts_with("proxies:") || t == "[Proxy]"
+        });
+    let mut nodes: Vec<Node> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    if !structured {
+        let links = extract_links(text);
+        for link in links {
+            nodes.push(node_from_link(&link, source.clone()));
+        }
+    }
+    if nodes.is_empty() {
+        let parsed = parse_subscription_lenient(text, SubscriptionFormat::Auto);
+        errors = parsed.errors;
+        for (index, cfg) in parsed.configs.iter().enumerate() {
+            let name = format!("节点 {} · {}", index + 1, cfg.server);
+            let link = link_from_config(cfg, &name);
+            nodes.push(node_from_config(cfg, link, name, source.clone()));
+        }
+    }
+    (nodes, errors)
+}
+
+fn apply_import(state: &AppState, new_nodes: Vec<Node>, parse_errors: Vec<String>) -> ImportResult {
     let mut store = state.store.lock().unwrap_or_else(|e| e.into_inner());
     let mut existing: HashSet<String> = store.nodes.iter().map(|n| n.link.clone()).collect();
     let mut added = 0usize;
@@ -672,12 +845,11 @@ fn apply_import(state: &AppState, links: Vec<String>, source: Option<String>) ->
     let mut unsupported = 0usize;
     let mut kinds: HashMap<String, usize> = HashMap::new();
     let mut new_ids: Vec<String> = Vec::new();
-    for link in links {
-        if !existing.insert(link.clone()) {
+    for node in new_nodes {
+        if !existing.insert(node.link.clone()) {
             duplicates += 1;
             continue;
         }
-        let node = node_from_link(&link, source.clone());
         if !node.supported {
             unsupported += 1;
             *kinds.entry(node.protocol.clone()).or_insert(0) += 1;
@@ -706,8 +878,8 @@ fn apply_import(state: &AppState, links: Vec<String>, source: Option<String>) ->
         }
     }
     state.save();
-    let mut message = if added == 0 && duplicates == 0 {
-        "未找到可导入的节点链接".to_string()
+    let mut message = if added == 0 && duplicates == 0 && parse_errors.is_empty() {
+        "未找到可导入的节点".to_string()
     } else {
         format!("新增 {added} 个节点")
     };
@@ -723,6 +895,14 @@ fn apply_import(state: &AppState, links: Vec<String>, source: Option<String>) ->
         message.push_str(&format!(
             "；其中 {unsupported} 个当前核心无法解析（{}），不可连接",
             detail.join("、")
+        ));
+    }
+    if !parse_errors.is_empty() {
+        let first = parse_errors.first().cloned().unwrap_or_default();
+        message.push_str(&format!(
+            "；{} 条订阅条目解析失败（{}）",
+            parse_errors.len(),
+            first
         ));
     }
     ImportResult {
@@ -769,7 +949,13 @@ async fn measure_node(link: &str, test_url: &str, timeout: Duration) -> Result<u
         path.push_str(query);
     }
     let config = parse_share_link(link).map_err(|e| format!("节点配置无效: {e}"))?;
-    let outbound = ProxyOutbound::new(config).map_err(|e| format!("构建出站失败: {e}"))?;
+    let mut outbound = ProxyOutbound::new(config).map_err(|e| format!("构建出站失败: {e}"))?;
+    if outbound.config().ech.is_some() {
+        outbound
+            .prepare_ech()
+            .await
+            .map_err(|e| format!("解析 ECH 配置失败: {e}"))?;
+    }
     let target = TargetAddr::from_host_port(&host, port);
     let started = Instant::now();
     let work = async {
@@ -920,11 +1106,23 @@ async fn do_connect(
         tracing::error!("{message}");
         message
     })?;
-    let outbound = Arc::new(ProxyOutbound::new(config).map_err(|e| {
+    let mut outbound = ProxyOutbound::new(config).map_err(|e| {
         let message = format!("构建出站失败: {e}");
         tracing::error!("{message}");
         message
-    })?);
+    })?;
+    if outbound.config().ech.is_some() {
+        match outbound.prepare_ech().await {
+            Ok(Some(list)) => tracing::info!("已解析 ECH 配置（{} 字节）", list.len()),
+            Ok(None) => {}
+            Err(e) => {
+                let message = format!("解析 ECH 配置失败: {e}");
+                tracing::error!("{message}");
+                return Err(message);
+            }
+        }
+    }
+    let outbound = Arc::new(outbound);
     let socks_outbound: Arc<dyn v2rayn_core::Outbound> = outbound.clone();
     let http_outbound: Arc<dyn v2rayn_core::Outbound> = outbound.clone();
     let auth_enabled = socks_auth.is_some();
@@ -1027,8 +1225,8 @@ fn import_links(
     text: String,
     source: Option<String>,
 ) -> Result<ImportResult, String> {
-    let links = extract_links(&text);
-    let result = apply_import(&state, links, source);
+    let (nodes, errors) = parse_import_text(&text, source);
+    let result = apply_import(&state, nodes, errors);
     if result.added > 0 {
         tracing::info!("{}", result.message);
     } else {
@@ -1051,13 +1249,17 @@ async fn import_subscription(
     let body = tokio::task::spawn_blocking(move || fetch_subscription(&fetch_url))
         .await
         .map_err(|e| format!("订阅任务失败: {e}"))??;
-    let links = extract_links(&body);
-    if links.is_empty() {
-        let message = "订阅内容中没有找到节点链接".to_string();
+    let (nodes, errors) = parse_import_text(&body, Some(url.clone()));
+    if nodes.is_empty() {
+        let detail = errors
+            .first()
+            .map(|e| format!("（{e}）"))
+            .unwrap_or_default();
+        let message = format!("订阅内容中没有解析到可用节点{detail}");
         tracing::warn!("{message}");
         return Err(message);
     }
-    let result = apply_import(&state, links, Some(url));
+    let result = apply_import(&state, nodes, errors);
     tracing::info!("{}", result.message);
     Ok(result)
 }
@@ -1458,6 +1660,10 @@ mod tests {
     const VLESS: &str = "vless://11111111-2222-3333-4444-555555555555@example.com:443?encryption=none&security=tls&sni=example.com&type=ws&host=example.com&path=%2Fws%3Fed%3D2048#Tokyo-01";
     const TROJAN: &str = "trojan://secret-pass@trojan.example.com:443?security=tls&type=ws&path=%2Ftr#Trojan-01";
     const SS: &str = "ss://YWVzLTEyOC1nY206cGFzcw==@ss.example.com:443#SS-01";
+    const VLESS_XHTTP: &str = "vless://11111111-2222-3333-4444-555555555555@xhttp.example.com:443?encryption=none&security=tls&sni=xhttp.example.com&type=xhttp&host=xhttp.example.com&path=%2Fxhttp%3Fmode%3Dstream-one#XHTTP-01";
+    const TROJAN_GRPC: &str = "trojan://secret-pass@grpc.example.com:443?security=tls&type=grpc&servicename=mysvc&authority=grpc.example.com#gRPC-01";
+    const VLESS_ECH: &str = "vless://11111111-2222-3333-4444-555555555555@ech.example.com:443?encryption=none&security=tls&sni=ech.example.com&type=ws&path=%2Fws&ech=cloudflare.com%2Bhttps%3A%2F%2Fcloudflare-dns.com%2Fdns-query#ECH-01";
+    const VLESS_SS_ENC: &str = "vless://11111111-2222-3333-4444-555555555555@ssws.example.com:443?encryption=none&security=tls&sni=ssws.example.com&type=ws&path=%2Fss%3Fenc%3Daes-256-gcm&enc=aes-256-gcm#SS-WS-01";
 
     #[test]
     fn extracts_plain_and_base64_links() {
@@ -1478,6 +1684,7 @@ mod tests {
         let vless = node_from_link(VLESS, None);
         assert!(vless.supported, "vless error: {:?}", vless.error);
         assert_eq!(vless.protocol, "vless");
+        assert_eq!(vless.transport, "ws");
         assert_eq!(vless.name, "Tokyo-01");
         assert_eq!(vless.server, "example.com");
         assert_eq!(vless.port, 443);
@@ -1494,13 +1701,45 @@ mod tests {
     }
 
     #[test]
-    fn marks_unsupported_protocols() {
+    fn supports_phase2_protocols_and_transports() {
         let ss = node_from_link(SS, None);
-        assert!(!ss.supported);
+        assert!(ss.supported, "ss error: {:?}", ss.error);
         assert_eq!(ss.protocol, "ss");
+        assert_eq!(ss.transport, "ws");
+        assert_eq!(ss.cipher.as_deref(), Some("aes-128-gcm"));
         assert_eq!(ss.name, "SS-01");
-        assert!(ss.error.is_some());
+        assert_eq!(ss.server, "ss.example.com");
 
+        let xhttp = node_from_link(VLESS_XHTTP, None);
+        assert!(xhttp.supported, "xhttp error: {:?}", xhttp.error);
+        assert_eq!(xhttp.transport, "xhttp");
+        assert_eq!(xhttp.name, "XHTTP-01");
+        assert!(xhttp.ws_path.starts_with("/xhttp"), "ws_path={}", xhttp.ws_path);
+
+        let grpc = node_from_link(TROJAN_GRPC, None);
+        assert!(grpc.supported, "grpc error: {:?}", grpc.error);
+        assert_eq!(grpc.protocol, "trojan");
+        assert_eq!(grpc.transport, "grpc");
+        assert_eq!(grpc.name, "gRPC-01");
+        assert_eq!(grpc.ws_path, "/mysvc");
+        assert_eq!(grpc.ws_host.as_deref(), Some("grpc.example.com"));
+
+        let ech = node_from_link(VLESS_ECH, None);
+        assert!(ech.supported, "ech error: {:?}", ech.error);
+        assert_eq!(
+            ech.ech.as_deref(),
+            Some("cloudflare.com+https://cloudflare-dns.com/dns-query")
+        );
+
+        let ss_enc = node_from_link(VLESS_SS_ENC, None);
+        assert!(ss_enc.supported, "enc error: {:?}", ss_enc.error);
+        assert_eq!(ss_enc.protocol, "ss");
+        assert_eq!(ss_enc.cipher.as_deref(), Some("aes-256-gcm"));
+        assert_eq!(ss_enc.transport, "ws");
+    }
+
+    #[test]
+    fn vmess_is_marked_unsupported() {
         let vmess_json = r#"{"v":"2","ps":"VMess-01","add":"vm.example.com","port":"8443","id":"11111111-2222-3333-4444-555555555555","net":"ws","tls":"tls"}"#;
         let vmess_link = format!("vmess://{}", STANDARD.encode(vmess_json.as_bytes()));
         let vmess = node_from_link(&vmess_link, None);
@@ -1513,15 +1752,41 @@ mod tests {
     }
 
     #[test]
+    fn rebuilt_links_roundtrip_through_core_parser() {
+        for link in [VLESS, TROJAN, SS, VLESS_XHTTP, TROJAN_GRPC, VLESS_ECH, VLESS_SS_ENC] {
+            let cfg = parse_share_link(link).expect("parse original link");
+            let rebuilt = link_from_config(&cfg, "round-trip");
+            let cfg2 = parse_share_link(&rebuilt)
+                .unwrap_or_else(|e| panic!("rebuilt link failed to parse: {e}\n{rebuilt}"));
+            assert_eq!(protocol_name(&cfg.protocol), protocol_name(&cfg2.protocol), "link={link}");
+            assert_eq!(cfg.transport, cfg2.transport, "link={link}");
+            assert_eq!(cfg.server, cfg2.server, "link={link}");
+            assert_eq!(cfg.port, cfg2.port, "link={link}");
+            assert_eq!(cfg.tls, cfg2.tls, "link={link}");
+            assert_eq!(cfg.sni, cfg2.sni, "link={link}");
+            assert_eq!(cfg.ws_path, cfg2.ws_path, "link={link}");
+            assert_eq!(cfg.ws_host, cfg2.ws_host, "link={link}");
+            assert_eq!(cfg.early_data, cfg2.early_data, "link={link}");
+            assert_eq!(ech_label(&cfg), ech_label(&cfg2), "link={link}");
+            let node = node_from_link(&rebuilt, None);
+            assert!(node.supported, "rebuilt node unsupported: {:?} link={rebuilt}", node.error);
+            assert_eq!(node.name, "round-trip");
+        }
+    }
+
+    #[test]
     fn imports_dedups_and_selects_first_supported() {
         let dir = std::env::temp_dir().join(format!("v2rayn-app-test-{}", now_ms()));
         let state = AppState::new(dir.clone(), Arc::new(LogBuffer::default()));
-        let links = extract_links(&format!("{SS}\n{VLESS}\n{TROJAN}\n{VLESS}"));
-        assert_eq!(links.len(), 3);
-        let result = apply_import(&state, links.clone(), Some("unit".into()));
+        let text = format!("{SS}\n{VLESS}\n{TROJAN}\n{VLESS}");
+        let (nodes, errors) = parse_import_text(&text, Some("unit".into()));
+        assert_eq!(nodes.len(), 3);
+        assert!(errors.is_empty());
+        let result = apply_import(&state, nodes, errors);
         assert_eq!(result.added, 3);
-        assert_eq!(result.unsupported, 1);
-        let result2 = apply_import(&state, links, Some("unit".into()));
+        assert_eq!(result.unsupported, 0);
+        let (nodes2, errors2) = parse_import_text(&text, Some("unit".into()));
+        let result2 = apply_import(&state, nodes2, errors2);
         assert_eq!(result2.added, 0);
         assert_eq!(result2.duplicates, 3);
         let store = state.store.lock().unwrap();
@@ -1529,9 +1794,65 @@ mod tests {
         let selected = store.selected_id.clone().expect("selection");
         let node = store.nodes.iter().find(|n| n.id == selected).unwrap();
         assert!(node.supported);
-        assert_eq!(node.name, "Tokyo-01");
+        assert_eq!(node.name, "SS-01");
         drop(store);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn imports_clash_and_singbox_subscriptions_via_core_parser() {
+        let clash = r#"
+proxies:
+  - name: clash-xhttp
+    type: vless
+    server: clash.example.com
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    network: xhttp
+    tls: true
+    servername: clash.example.com
+    ws-opts:
+      path: /clash-xhttp
+      headers:
+        Host: clash.example.com
+"#;
+        let (nodes, errors) = parse_import_text(clash, Some("clash".into()));
+        assert_eq!(errors, Vec::<String>::new());
+        assert_eq!(nodes.len(), 1, "nodes: {nodes:?}");
+        let node = &nodes[0];
+        assert!(node.supported, "error: {:?}", node.error);
+        assert_eq!(node.protocol, "vless");
+        assert_eq!(node.transport, "xhttp");
+        assert_eq!(node.server, "clash.example.com");
+        assert_eq!(node.ws_path, "/clash-xhttp");
+        let reparsed = parse_share_link(&node.link).expect("rebuilt clash link parses");
+        assert_eq!(transport_name(reparsed.transport), "xhttp");
+
+        let singbox = r#"{
+  "outbounds": [
+    {
+      "type": "shadowsocks",
+      "tag": "sb-ss",
+      "server": "sb.example.com",
+      "server_port": 443,
+      "method": "aes-256-gcm",
+      "password": "11111111-2222-3333-4444-555555555555",
+      "plugin": "v2ray-plugin",
+      "plugin_opts": "tls;host=sb.example.com;path=/sb"
+    }
+  ]
+}"#;
+        let (nodes, errors) = parse_import_text(singbox, Some("singbox".into()));
+        assert_eq!(errors, Vec::<String>::new());
+        assert_eq!(nodes.len(), 1, "nodes: {nodes:?}");
+        let node = &nodes[0];
+        assert!(node.supported, "error: {:?}", node.error);
+        assert_eq!(node.protocol, "ss");
+        assert_eq!(node.cipher.as_deref(), Some("aes-256-gcm"));
+        assert_eq!(node.server, "sb.example.com");
+        assert!(node.tls);
+        let reparsed = parse_share_link(&node.link).expect("rebuilt sing-box link parses");
+        assert_eq!(protocol_name(&reparsed.protocol), "ss");
     }
 
     #[test]
@@ -1549,5 +1870,15 @@ mod tests {
         assert!(store.settings.socks_username.is_empty());
         assert!(store.settings.socks_password.is_empty());
     }
-}
 
+    #[test]
+    fn legacy_node_json_defaults_transport_fields() {
+        let node: Node = serde_json::from_str(
+            r#"{"id":"x","name":"old","link":"vless://a@b:443","protocol":"vless","server":"b","port":443,"tls":true,"sni":null,"ws_path":"/","ws_host":null,"early_data":null,"supported":true,"error":null}"#,
+        )
+        .unwrap();
+        assert_eq!(node.transport, "ws");
+        assert!(node.cipher.is_none());
+        assert!(node.ech.is_none());
+    }
+}

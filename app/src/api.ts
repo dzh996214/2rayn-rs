@@ -5,6 +5,9 @@ export interface NodeInfo {
   name: string;
   link: string;
   protocol: string;
+  transport: string;
+  cipher: string | null;
+  ech: string | null;
   server: string;
   port: number;
   tls: boolean;

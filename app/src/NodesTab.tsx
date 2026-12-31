@@ -92,11 +92,20 @@ function NodeRow({
           </span>
           {node.tls && <span className="badge tls">TLS</span>}
           {node.supported ? (
-            node.ws_path && node.ws_path !== "/" ? (
-              <span className="badge ws" title={node.ws_path}>
-                {node.ws_path.length > 22 ? node.ws_path.slice(0, 22) + "…" : node.ws_path}
+            <>
+              <span className={`badge transport-${node.transport}`}>
+                {node.transport === "grpc" ? "gRPC" : node.transport.toUpperCase()}
+                {node.ws_path && node.ws_path !== "/"
+                  ? " " + (node.ws_path.length > 20 ? node.ws_path.slice(0, 20) + "…" : node.ws_path)
+                  : ""}
               </span>
-            ) : null
+              {node.cipher && <span className="badge cipher">{node.cipher}</span>}
+              {node.ech && (
+                <span className="badge ech" title={node.ech}>
+                  ECH
+                </span>
+              )}
+            </>
           ) : (
             <span className="badge bad" title={node.error ?? ""}>
               不可用
@@ -164,7 +173,10 @@ export default function NodesTab({
   const doImportLinks = async () => {
     const text = linkText.trim();
     if (!text) {
-      setNotice({ kind: "info", text: "请粘贴分享链接（每行一个，支持 vless:// / trojan:// 等）" });
+      setNotice({
+        kind: "info",
+        text: "请粘贴分享链接（每行一个，支持 vless:// / trojan:// / ss://，含 WS / XHTTP / gRPC / ECH）",
+      });
       return;
     }
     setBusy("import");
@@ -247,11 +259,11 @@ export default function NodesTab({
         <div className="card import-card">
           <div className="card-head">
             <h2>导入节点</h2>
-            <span className="muted">vless:// · trojan:// 等核心支持的协议</span>
+            <span className="muted">vless:// · trojan:// · ss://（WS / XHTTP / gRPC / ECH）</span>
           </div>
           <textarea
             className="link-input"
-            placeholder={"粘贴分享链接，每行一个：\nvless://uuid@host:443?security=tls&type=ws&path=%2Fws#节点名称\ntrojan://password@host:443?security=tls&type=ws&path=%2Fws#节点名称"}
+            placeholder={"粘贴分享链接，每行一个（也支持 Base64 / Clash / Surge / sing-box / Shadowrocket 订阅内容）：\nvless://uuid@host:443?security=tls&type=ws&path=%2Fws#节点名称\ntrojan://password@host:443?security=tls&type=xhttp&path=%2F#节点名称\nss://base64(method:password)@host:443?type=ws&security=tls&path=%2Fws#节点名称"}
             value={linkText}
             onChange={(e) => setLinkText(e.target.value)}
             spellCheck={false}
@@ -342,8 +354,12 @@ export default function NodesTab({
                 <div className="detail-value">{selectedNode.name}</div>
               </div>
               <div className="detail-item">
-                <label>协议</label>
-                <div className="detail-value">{protocolLabel(selectedNode.protocol)}</div>
+                <label>协议 / 传输</label>
+                <div className="detail-value">
+                  {protocolLabel(selectedNode.protocol)} ·{" "}
+                  {selectedNode.transport === "grpc" ? "gRPC" : selectedNode.transport.toUpperCase()}
+                  {selectedNode.cipher ? ` · ${selectedNode.cipher}` : ""}
+                </div>
               </div>
               <div className="detail-item">
                 <label>服务器</label>
@@ -358,13 +374,19 @@ export default function NodesTab({
                 </div>
               </div>
               <div className="detail-item">
-                <label>路径</label>
+                <label>{selectedNode.transport === "grpc" ? "Service Name" : "路径"}</label>
                 <div className="detail-value mono">{selectedNode.ws_path || "—"}</div>
               </div>
               <div className="detail-item">
                 <label>Host / Early Data</label>
                 <div className="detail-value mono">
                   {selectedNode.ws_host ?? "—"} / {selectedNode.early_data ?? "—"}
+                </div>
+              </div>
+              <div className="detail-item">
+                <label>ECH</label>
+                <div className="detail-value mono" title={selectedNode.ech ?? ""}>
+                  {selectedNode.ech ?? "未启用"}
                 </div>
               </div>
               <div className="detail-item">

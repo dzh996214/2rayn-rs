@@ -1350,3 +1350,25 @@ body {
   row-gap: 6px;
 }
 
+
+.badge.transport-xhttp {
+  background: rgba(244, 114, 182, 0.16);
+  color: #fbcfe8;
+}
+
+.badge.transport-grpc {
+  background: rgba(251, 146, 60, 0.16);
+  color: #fed7aa;
+}
+
+.badge.cipher {
+  background: rgba(45, 212, 191, 0.14);
+  color: #99f6e4;
+  font-weight: 500;
+}
+
+.badge.ech {
+  background: rgba(167, 139, 250, 0.22);
+  color: #ddd6fe;
+}
+
