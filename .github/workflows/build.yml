@@ -157,7 +157,8 @@ jobs:
 
   ios:
     name: iOS unsigned IPA (arm64)
-    runs-on: macos-latest
+    runs-on: macos-15-intel
+    timeout-minutes: 90
     defaults:
       run:
         working-directory: app
